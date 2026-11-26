@@ -150,6 +150,14 @@ pub fn hide_cursor_corner() {
     move_cursor_abs(max_x, max_y);
 }
 
+/// Client-side cursor hide that routes through the Windows Lock-Screen Service agent when active.
+pub fn inject_hide_cursor_corner() {
+    #[cfg(target_os = "windows")]
+    windows::inject_hide_cursor_corner();
+    #[cfg(not(target_os = "windows"))]
+    hide_cursor_corner();
+}
+
 pub fn inject_mouse_move_norm(norm_x: f32, norm_y: f32, dx: i32, dy: i32) {
     #[cfg(target_os = "windows")]
     windows::inject_mouse_move_norm(norm_x, norm_y, dx, dy);

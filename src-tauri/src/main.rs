@@ -10,6 +10,7 @@ mod platform;
 mod protocol;
 mod reliable;
 mod webview2_loader;
+mod win_service;
 
 use client::{ClientEngine, ClientStatus};
 use config::{
@@ -79,6 +80,43 @@ fn register_firewall_rule(state: State<'_, AppState>, port: u16) -> Result<Strin
     match &res {
         Ok(msg) => state.host.log(format!("Firewall: {msg}")),
         Err(err) => state.host.log(format!("[Error] Firewall: {err}")),
+    }
+    res
+}
+
+#[tauri::command]
+fn get_service_status() -> win_service::ServiceStatusInfo {
+    win_service::query_service_status()
+}
+
+#[tauri::command]
+fn install_lockscreen_service(state: State<'_, AppState>) -> Result<String, String> {
+    let res = win_service::install_service();
+    match &res {
+        Ok(msg) => {
+            state.host.log(format!("Service: {msg}"));
+            state.client.log(format!("Service: {msg}"));
+        }
+        Err(err) => {
+            state.host.log(format!("[Error] Service: {err}"));
+            state.client.log(format!("[Error] Service: {err}"));
+        }
+    }
+    res
+}
+
+#[tauri::command]
+fn uninstall_lockscreen_service(state: State<'_, AppState>) -> Result<String, String> {
+    let res = win_service::uninstall_service();
+    match &res {
+        Ok(msg) => {
+            state.host.log(format!("Service: {msg}"));
+            state.client.log(format!("Service: {msg}"));
+        }
+        Err(err) => {
+            state.host.log(format!("[Error] Service: {err}"));
+            state.client.log(format!("[Error] Service: {err}"));
+        }
     }
     res
 }
@@ -363,10 +401,24 @@ async fn win_close(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--service") {
+        win_service::run_windows_service();
+        return;
+    }
+    if args.iter().any(|a| a == "--input-agent") {
+        let parent_pid = args
+            .windows(2)
+            .find(|w| w[0] == "--parent-pid")
+            .and_then(|w| w[1].parse::<u32>().ok());
+        win_service::run_input_agent(parent_pid);
+        return;
+    }
+
     webview2_loader::init();
     tracing_subscriber::fmt::init();
 
-    let launched_autostart = std::env::args().any(|a| a == "--autostart");
+    let launched_autostart = args.iter().any(|a| a == "--autostart");
     let duplicate_instance = platform::check_already_running();
 
     // Prevent WebView2 HRESULT(0x800700AA) "resource in use" crash when a second instance
@@ -531,6 +583,9 @@ fn main() {
             is_admin,
             log_activity,
             register_firewall_rule,
+            get_service_status,
+            install_lockscreen_service,
+            uninstall_lockscreen_service,
             get_startup_enabled,
             set_auto_start_in_tray,
             get_local_screen_info,

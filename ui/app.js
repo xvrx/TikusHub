@@ -62,6 +62,7 @@ function applyLanguage(lang) {
 
   updateAdminBadge();
   updateAutostartButtons();
+  refreshServiceStatus();
   syncQuickMousePanel();
   renderWhitelist();
   refreshLogButtons();
@@ -437,6 +438,79 @@ async function handleRegisterFirewall(triggerBtn) {
   }
 }
 
+async function refreshServiceStatus() {
+  const badge = $("settings-svc-status");
+  const btnInstall = $("btn-settings-svc-install");
+  const btnRemove = $("btn-settings-svc-remove");
+  if (!badge) return;
+  try {
+    const st = await invoke("get_service_status");
+    if (!st.supported) {
+      badge.textContent = "Windows Only";
+      badge.className = "admin-badge warn";
+      btnInstall.disabled = true;
+      btnRemove.disabled = true;
+      return;
+    }
+    if (st.running && st.agent_connected) {
+      badge.textContent = t("svcRunning");
+      badge.className = "admin-badge ok";
+      btnInstall.textContent = t("reinstallSvc");
+      btnRemove.disabled = false;
+    } else if (st.running) {
+      badge.textContent = t("svcStarting");
+      badge.className = "admin-badge warn";
+      btnInstall.textContent = t("reinstallSvc");
+      btnRemove.disabled = false;
+    } else if (st.installed) {
+      badge.textContent = t("svcStopped");
+      badge.className = "admin-badge warn";
+      btnInstall.textContent = t("reinstallSvc");
+      btnRemove.disabled = false;
+    } else {
+      badge.textContent = t("svcNotInstalled");
+      badge.className = "admin-badge warn";
+      btnInstall.textContent = t("installSvc");
+      btnRemove.disabled = true;
+    }
+  } catch (_) {}
+}
+
+async function handleInstallService() {
+  if (!runningAsAdmin) {
+    if (!window.confirm(t("svcConfirmInstall"))) return;
+  }
+  try {
+    const msg = await invoke("install_lockscreen_service");
+    $("settings-svc-feedback").textContent = msg;
+    $("settings-svc-feedback").className = "feedback-line";
+    setTimeout(refreshServiceStatus, 1800);
+    setTimeout(refreshServiceStatus, 4000);
+    await pollStatus();
+  } catch (err) {
+    $("settings-svc-feedback").textContent = String(err);
+    $("settings-svc-feedback").className = "feedback-line err";
+    await pollStatus();
+  }
+}
+
+async function handleRemoveService() {
+  if (!runningAsAdmin) {
+    if (!window.confirm(t("svcConfirmRemove"))) return;
+  }
+  try {
+    const msg = await invoke("uninstall_lockscreen_service");
+    $("settings-svc-feedback").textContent = msg;
+    $("settings-svc-feedback").className = "feedback-line";
+    setTimeout(refreshServiceStatus, 1800);
+    await pollStatus();
+  } catch (err) {
+    $("settings-svc-feedback").textContent = String(err);
+    $("settings-svc-feedback").className = "feedback-line err";
+    await pollStatus();
+  }
+}
+
 async function handleToggleAutostart() {
   const next = !startupEnabled;
   try {
@@ -683,9 +757,14 @@ function bindEvents() {
   $("btn-modal-x").onclick = closeClientModal;
   $("btn-modal-save").onclick = saveClientModal;
 
-  $("btn-settings").onclick = () => $("settings-modal").classList.remove("hidden");
+  $("btn-settings").onclick = () => {
+    $("settings-modal").classList.remove("hidden");
+    refreshServiceStatus();
+  };
   $("btn-settings-close").onclick = () => $("settings-modal").classList.add("hidden");
   $("btn-settings-ok").onclick = () => $("settings-modal").classList.add("hidden");
+  $("btn-settings-svc-install").onclick = handleInstallService;
+  $("btn-settings-svc-remove").onclick = handleRemoveService;
 }
 
 function flashButton(btn, label) {

@@ -140,6 +140,12 @@ pub fn pulse_keep_awake() {
 
 /// Wakes a dimmed/asleep display and ensures Windows shows the mouse cursor right away.
 pub fn wake_display_and_cursor(norm_x: f32, norm_y: f32) {
+    if crate::win_service::try_send_agent_command(crate::win_service::AgentCommand::WakeAndMove {
+        norm_x,
+        norm_y,
+    }) {
+        return;
+    }
     unsafe {
         SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
         // Tiny relative mouse nudge wakes display + unhides cursor if Windows hid it during idle
@@ -165,6 +171,16 @@ pub fn wake_display_and_cursor(norm_x: f32, norm_y: f32) {
     inject_mouse_move_norm(norm_x, norm_y, 0, 0);
 }
 
+pub fn inject_hide_cursor_corner() {
+    if crate::win_service::try_send_agent_command(
+        crate::win_service::AgentCommand::HideCursorCorner,
+    ) {
+        return;
+    }
+    let b = get_virtual_screen_bounds();
+    move_cursor_abs(b.x + b.width as i32 - 1, b.y + b.height as i32 - 1);
+}
+
 pub fn move_cursor_abs(x: i32, y: i32) {
     unsafe {
         SetCursorPos(x, y);
@@ -172,6 +188,11 @@ pub fn move_cursor_abs(x: i32, y: i32) {
 }
 
 pub fn inject_mouse_move_norm(norm_x: f32, norm_y: f32, _dx: i32, _dy: i32) {
+    if crate::win_service::try_send_agent_command(
+        crate::win_service::AgentCommand::MouseMoveNorm { norm_x, norm_y },
+    ) {
+        return;
+    }
     let abs_x = (norm_x.clamp(0.0, 1.0) * 65535.0).round() as i32;
     let abs_y = (norm_y.clamp(0.0, 1.0) * 65535.0).round() as i32;
     unsafe {
@@ -193,6 +214,11 @@ pub fn inject_mouse_move_norm(norm_x: f32, norm_y: f32, _dx: i32, _dy: i32) {
 }
 
 pub fn inject_mouse_button(button: u8, pressed: bool) {
+    if crate::win_service::try_send_agent_command(
+        crate::win_service::AgentCommand::MouseButton { button, pressed },
+    ) {
+        return;
+    }
     let (flag, mouse_data) = match (button, pressed) {
         (1, true) => (MOUSEEVENTF_LEFTDOWN, 0),
         (1, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -225,6 +251,11 @@ pub fn inject_mouse_button(button: u8, pressed: bool) {
 }
 
 pub fn inject_mouse_scroll(dx: i32, dy: i32) {
+    if crate::win_service::try_send_agent_command(
+        crate::win_service::AgentCommand::MouseScroll { dx, dy },
+    ) {
+        return;
+    }
     unsafe {
         if dy != 0 {
             let input = INPUT {
@@ -263,6 +294,12 @@ pub fn inject_mouse_scroll(dx: i32, dy: i32) {
 
 pub fn inject_key(key: CanonicalKey, pressed: bool) -> bool {
     if key.vk == 0 && key.scancode == 0 {
+        return true;
+    }
+    if crate::win_service::try_send_agent_command(crate::win_service::AgentCommand::KeyEvent {
+        key,
+        pressed,
+    }) {
         return true;
     }
     let mut flags = 0u32;
@@ -316,8 +353,9 @@ pub fn is_running_as_admin() -> bool {
 
 static INSTANCE_MUTEX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
-/// Detects if another TikusHub process is already running in this session via both
-/// a named Win32 mutex and process list check (handles elevated Admin instances and older builds).
+/// Detects if another TikusHub GUI instance is already running in this user session via
+/// a named Win32 mutex (`ERROR_ALREADY_EXISTS` or `ERROR_ACCESS_DENIED` for elevated instances).
+/// Headless `--service` and `--input-agent` processes never acquire this mutex, avoiding false positives.
 pub fn check_already_running() -> bool {
     let mut duplicate = false;
     INSTANCE_MUTEX.get_or_init(|| unsafe {
@@ -329,32 +367,6 @@ pub fn check_already_running() -> bool {
         }
         h as usize
     });
-
-    if !duplicate {
-        let my_pid = std::process::id().to_string();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(fname) = exe.file_name().and_then(|s| s.to_str()) {
-                if let Ok(out) = Command::new("tasklist")
-                    .args(["/FI", &format!("IMAGENAME eq {fname}"), "/FO", "CSV", "/NH"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    for line in stdout.lines() {
-                        let cols: Vec<&str> = line.split(',').collect();
-                        if cols.len() >= 2 {
-                            let pid = cols[1].trim().trim_matches('"');
-                            if !pid.is_empty() && pid != my_pid && pid.chars().all(|c| c.is_ascii_digit()) {
-                                duplicate = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     duplicate
 }
 

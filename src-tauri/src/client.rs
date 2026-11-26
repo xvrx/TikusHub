@@ -422,7 +422,7 @@ impl ClientEngine {
                                 active_here.store(false, Ordering::SeqCst);
                                 release_all_held(&mut held_keys, &mut held_buttons);
                                 platform::defocus_own_window_if_foreground();
-                                platform::hide_cursor_corner();
+                                platform::inject_hide_cursor_corner();
 
                                 if cfg.clipboard_sync {
                                     let cur_seq = platform::get_clipboard_sequence();

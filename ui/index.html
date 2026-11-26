@@ -451,6 +451,17 @@
         </div>
 
         <div class="settings-block">
+          <div class="settings-title" data-i18n="svcSectionTitle">Lock-Screen &amp; UAC Service (Windows)</div>
+          <div class="sub" data-i18n="svcSectionDesc">Optional LocalSystem service enabling cursor &amp; keyboard control on the Windows Login/Lock screen and UAC prompts. Keep tikusHub.exe in a fixed folder.</div>
+          <div class="settings-btn-row">
+            <span id="settings-svc-status" class="admin-badge warn">Not Installed</span>
+            <button id="btn-settings-svc-install" class="hud-btn small cyan" data-i18n="installSvc">Install Service</button>
+            <button id="btn-settings-svc-remove" class="hud-btn small danger" data-i18n="removeSvc">Remove Service</button>
+          </div>
+          <div id="settings-svc-feedback" class="feedback-line"></div>
+        </div>
+
+        <div class="settings-block">
           <div class="settings-title" data-i18n="startupSectionTitle">Startup &amp; Tray</div>
           <div class="sub" data-i18n="startupSectionDesc">Launch automatically in tray with saved config. Use &#9662; for tray and &#10005; to exit.</div>
           <div class="settings-btn-row">
