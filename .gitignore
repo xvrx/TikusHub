@@ -1,0 +1,42 @@
+# Rust / Cargo / Tauri build artifacts
+target/
+src-tauri/target/
+src-tauri/gen/
+**/*.rs.bk
+
+# Portable distribution folder & compiled binaries
+portable/
+*.exe
+*.dll
+*.pdb
+*.so
+*.dylib
+*.a
+*.lib
+*.msi
+*.deb
+*.rpm
+*.AppImage
+*.dmg
+
+# Keep the small embedded WebView2Loader.dll required by windows-gnu builds
+!src-tauri/vendor/x64/WebView2Loader.dll
+
+# Node / Tauri CLI dependencies
+node_modules/
+npm-debug.log*
+
+# Local runtime config, secrets & logs
+tikushub.config.json
+synergy-udp.config.json
+*.log
+received/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

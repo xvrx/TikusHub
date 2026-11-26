@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TikusHub</title>
+    <link rel="stylesheet" href="theme-hud.css" />
+  </head>
+  <body>
+    <!-- Frameless Top HUD Bar (clean center drag space) -->
+    <header class="hud-topbar" data-tauri-drag-region>
+      <div class="topbar-left" data-tauri-drag-region>
+        <img id="brand-icon" class="brand-icon" alt="" data-tauri-drag-region />
+        <span id="brand-name" class="brand-title" data-tauri-drag-region>TikusHub</span>
+      </div>
+
+      <div class="topbar-drag-spacer" data-tauri-drag-region></div>
+
+      <div class="topbar-right no-drag">
+        <div class="mode-toggle-group">
+          <button id="btn-mode-host" class="mode-btn active" data-i18n="modeHost">Host</button>
+          <button id="btn-mode-client" class="mode-btn" data-i18n="modeClient">Client</button>
+        </div>
+
+        <div class="hotkey-stack">
+          <div class="hotkey-row has-tip" data-i18n-tip="panicTip">
+            <span class="hk-label" data-i18n="panicLabel">Panic</span>
+            <kbd>Ctrl+Alt+Home</kbd>
+          </div>
+          <div class="hotkey-row has-tip" data-i18n-tip="lockTip">
+            <span class="hk-label" data-i18n="lockLabel">Lock</span>
+            <kbd>ScrollLock</kbd>
+          </div>
+        </div>
+
+        <div class="lang-toggle-group" title="Language / Bahasa">
+          <button id="btn-lang-en" class="lang-btn active">EN</button>
+          <button id="btn-lang-id" class="lang-btn">ID</button>
+        </div>
+
+        <button id="btn-settings" class="hud-btn small" data-i18n="settings">Settings</button>
+
+        <div class="win-controls">
+          <button id="btn-win-tray" class="win-btn tray" data-i18n-tip="winTrayTip">&#9662;</button>
+          <button id="btn-win-min" class="win-btn" data-i18n-tip="winMinTip">&#9472;</button>
+          <button id="btn-win-max" class="win-btn" data-i18n-tip="winMaxTip">&#9633;</button>
+          <button id="btn-win-close" class="win-btn close" data-i18n-tip="winCloseTip">&#10005;</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- ================= HOST VIEW ================= -->
+    <main id="view-host" class="view active">
+      <section class="hud-panel param-bar bracketed">
+        <div class="field w-port">
+          <label for="host-port" class="has-tip" data-i18n="portLabel" data-i18n-tip="portTip">Port</label>
+          <input id="host-port" type="number" min="1" max="65535" value="24800" />
+        </div>
+        <div class="field w-pass">
+          <label for="host-password" data-i18n="passwordLabel">Password</label>
+          <input id="host-password" type="password" data-i18n-ph="passwordPlaceholder" placeholder="Optional" />
+        </div>
+        <div class="field w-tiny">
+          <label for="host-dead-corner" class="has-tip" data-i18n="deadCornerLabel" data-i18n-tip="deadCornerTip">Dead Corner (px)</label>
+          <input id="host-dead-corner" type="number" min="0" max="200" value="24" />
+        </div>
+        <div class="field w-tiny">
+          <label for="host-switch-delay" class="has-tip" data-i18n="delayLabel" data-i18n-tip="delayTip">Delay (ms)</label>
+          <input id="host-switch-delay" type="number" min="0" max="1000" step="10" value="0" />
+        </div>
+
+        <label class="hud-check has-tip" data-i18n-tip="clipboardTip">
+          <input id="host-clipboard" type="checkbox" checked />
+          <span class="check-box"></span>
+          <span data-i18n="clipboard">Clipboard</span>
+        </label>
+
+        <button id="btn-host-autostart" class="hud-btn small toggle-btn" data-i18n-tip="startupTip">
+          Startup Tray: Off
+        </button>
+
+        <div class="spacer"></div>
+
+        <button id="btn-host-open-recv" class="hud-btn small" data-i18n="receivedFiles" data-i18n-tip="receivedFilesTip">
+          Received Files
+        </button>
+        <button id="btn-cursor-lock" class="hud-btn small" data-i18n-tip="lockTip">
+          Cursor: Unlocked
+        </button>
+      </section>
+
+      <section class="telemetry-split">
+        <div class="hud-panel ip-bar">
+          <span class="tele-label" data-i18n="ipLabel">Host IP</span>
+          <code id="host-lan-ips" class="ip-readout">...</code>
+          <button id="btn-copy-ip" class="hud-btn tiny" data-i18n="copyIp">Copy</button>
+          <button id="btn-reg-fw" class="hud-btn tiny cyan" data-i18n="registerFw" data-i18n-tip="registerFwTip">
+            Register Firewall
+          </button>
+          <span id="admin-notice" class="admin-badge warn" data-i18n-tip="adminReqTip">Admin Req</span>
+        </div>
+
+        <div class="hud-panel status-bar">
+          <span class="tele-label" data-i18n="statusLabel">Status</span>
+          <span id="host-status-label" class="status-text offline">Stopped</span>
+          <span id="host-status-led" class="led offline"></span>
+          <div class="spacer"></div>
+          <button id="btn-host-toggle" class="hud-btn cyan">Start Server</button>
+        </div>
+      </section>
+
+      <div class="host-workspace">
+        <section class="hud-panel canvas-panel bracketed">
+          <div class="panel-header">
+            <div>
+              <h2 data-i18n="canvasTitle">Screen Layout</h2>
+              <div class="sub" data-i18n="canvasHint">Drag to snap edges · Right-click client to send file</div>
+            </div>
+            <div class="header-actions">
+              <button id="btn-host-refresh-res" class="hud-btn tiny" data-i18n="syncHostRes" data-i18n-tip="syncHostResTip">Sync Res</button>
+              <button id="btn-center-canvas" class="hud-btn tiny" data-i18n="center">Center</button>
+            </div>
+          </div>
+
+          <div id="layout-canvas" class="layout-canvas">
+            <svg class="radar-overlay" viewBox="0 0 600 400" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+              <line x1="0" y1="200" x2="600" y2="200" class="radar-axis" />
+              <line x1="300" y1="0" x2="300" y2="400" class="radar-axis" />
+              <circle cx="300" cy="200" r="55" class="radar-ring" />
+              <circle cx="300" cy="200" r="110" class="radar-ring dashed" />
+              <circle cx="300" cy="200" r="165" class="radar-ring" />
+              <path d="M 288 200 L 312 200 M 300 188 L 300 212" class="radar-cross" />
+            </svg>
+            <div id="canvas-nodes" class="canvas-nodes"></div>
+          </div>
+        </section>
+
+        <div class="right-column">
+          <section class="hud-panel specs-panel bracketed">
+            <div class="panel-header">
+              <h2 data-i18n="specsTitle">Network &amp; Mouse Specs</h2>
+            </div>
+
+            <div class="meter-row">
+              <div class="meter-label">
+                <span class="has-tip" data-i18n="edgeDelay" data-i18n-tip="delayTip">Switch Delay</span>
+                <span id="meter-delay-val" class="meter-val">0 ms</span>
+              </div>
+              <div id="meter-delay" class="seg-meter" data-kind="delay"></div>
+            </div>
+
+            <div class="meter-row">
+              <div class="meter-label">
+                <span class="has-tip" data-i18n="deadCorner" data-i18n-tip="deadCornerTip">Dead Corner</span>
+                <span id="meter-dead-val" class="meter-val">24 px</span>
+              </div>
+              <div id="meter-dead" class="seg-meter" data-kind="dead"></div>
+            </div>
+
+            <div class="client-mouse-box">
+              <div class="meter-label">
+                <span data-i18n="selectedClientMouse">Client Mouse Profile</span>
+                <span id="sel-client-label" class="meter-val">Select a client</span>
+              </div>
+              <div class="mouse-mini-grid">
+                <div class="field">
+                  <label for="quick-sens" class="has-tip" data-i18n="sensLabel" data-i18n-tip="sensTip">Sens</label>
+                  <input id="quick-sens" type="number" step="0.1" min="0.2" max="6.0" value="1.6" disabled />
+                </div>
+                <div class="field">
+                  <label for="quick-accel" class="has-tip" data-i18n="accelLabel" data-i18n-tip="accelTip">Accel</label>
+                  <input id="quick-accel" type="number" step="0.05" min="0.0" max="3.0" value="0.35" disabled />
+                </div>
+                <div class="field">
+                  <label for="quick-smooth" class="has-tip" data-i18n="smoothLabel" data-i18n-tip="smoothTip">Smooth</label>
+                  <input id="quick-smooth" type="number" step="0.05" min="0.0" max="0.8" value="0.0" disabled />
+                </div>
+                <div class="field">
+                  <label for="quick-scroll" class="has-tip" data-i18n="scrollLabel" data-i18n-tip="scrollTip">Scroll</label>
+                  <input id="quick-scroll" type="number" step="0.1" min="0.2" max="3.0" value="1.0" disabled />
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="hud-panel whitelist-panel bracketed">
+            <div class="panel-header">
+              <h2 data-i18n="whitelistTitle">Client Whitelist</h2>
+              <button id="btn-add-client" class="hud-btn tiny cyan" data-i18n="addClient">+ Add Client</button>
+            </div>
+            <div id="whitelist-list" class="whitelist-list"></div>
+          </section>
+        </div>
+      </div>
+
+      <section id="host-transfer-panel" class="hud-panel transfer-panel hidden">
+        <div class="transfer-head">
+          <span class="settings-title" data-i18n="fileBridgeTitle">File Transfer Bridge</span>
+          <div class="header-actions">
+            <button id="btn-host-tx-folder" class="hud-btn tiny" data-i18n="openFolder">Open Folder</button>
+            <button id="btn-host-tx-clear" class="hud-btn tiny" data-i18n="clearDone">Clear</button>
+          </div>
+        </div>
+        <div id="host-transfer-list" class="transfer-list"></div>
+      </section>
+
+      <section id="host-log-panel" class="hud-panel log-panel">
+        <div class="log-header">
+          <div class="log-title-line">
+            <span data-i18n="activityLog">Activity Log</span>
+            <span class="sep">&middot;</span>
+            <span><span data-i18n="network">Network</span>: <strong id="host-net-state">Offline</strong></span>
+            <span class="sep">&middot;</span>
+            <span><span data-i18n="latency">Latency</span>: <strong id="host-latency-val">-- ms</strong></span>
+          </div>
+          <div class="log-controls">
+            <div id="host-pps-bars" class="pps-meter"></div>
+            <button id="btn-host-log-toggle" class="hud-btn tiny" data-i18n="collapse">Collapse</button>
+          </div>
+        </div>
+        <div class="timeline-ruler" aria-hidden="true"></div>
+        <div id="host-logs" class="log-box"></div>
+      </section>
+    </main>
+
+    <!-- ================= CLIENT VIEW ================= -->
+    <main id="view-client" class="view">
+      <div class="client-center-wrap">
+        <section class="hud-panel client-terminal bracketed">
+          <div class="panel-header">
+            <h2 data-i18n="clientTitle">Connect to Host</h2>
+            <div class="status-inline">
+              <span id="client-status-led" class="led offline"></span>
+              <span id="client-status-text" class="status-text offline">Disconnected</span>
+            </div>
+          </div>
+
+          <div class="client-form-grid">
+            <div class="field">
+              <label for="client-ip" data-i18n="hostIpLabel">Host IP / Hostname</label>
+              <input id="client-ip" type="text" placeholder="192.168.1.10" />
+            </div>
+            <div class="field">
+              <label for="client-port" class="has-tip" data-i18n="portLabel" data-i18n-tip="portTip">Port</label>
+              <input id="client-port" type="number" min="1" max="65535" value="24800" />
+            </div>
+            <div class="field">
+              <label for="client-password" data-i18n="passwordLabel">Password</label>
+              <input id="client-password" type="password" data-i18n-ph="passwordPlaceholder" placeholder="Optional" />
+            </div>
+            <div class="field">
+              <label for="client-name" data-i18n="screenNameLabel">Screen Name</label>
+              <input id="client-name" type="text" placeholder="Workstation-02" />
+            </div>
+          </div>
+
+          <div class="client-transport-row">
+            <span class="tele-label" data-i18n="transportLabel">Transport</span>
+            <div class="transport-group">
+              <button id="btn-tr-udp" class="tr-btn active" data-i18n="trUdp" data-i18n-tip="trUdpTip">UDP</button>
+              <button id="btn-tr-tcp" class="tr-btn" data-i18n="trTcp" data-i18n-tip="trTcpTip">TCP</button>
+              <button id="btn-tr-auto" class="tr-btn" data-i18n="trAuto" data-i18n-tip="trAutoTip">Auto</button>
+            </div>
+            <div class="spacer"></div>
+            <button id="btn-client-autostart" class="hud-btn small toggle-btn" data-i18n-tip="startupTip">
+              Startup Tray: Off
+            </button>
+          </div>
+
+          <div class="client-switches">
+            <label class="hud-check has-tip" data-i18n-tip="clipboardTip">
+              <input id="client-clipboard" type="checkbox" checked />
+              <span class="check-box"></span>
+              <span data-i18n="clipboard">Clipboard</span>
+            </label>
+            <label class="hud-check">
+              <input id="client-reconnect" type="checkbox" checked />
+              <span class="check-box"></span>
+              <span data-i18n="autoReconnect">Auto-Reconnect</span>
+            </label>
+            <label class="hud-check has-tip" data-i18n-tip="keepAwakeTip">
+              <input id="client-keep-awake" type="checkbox" checked />
+              <span class="check-box"></span>
+              <span data-i18n="keepAwake">Keep Awake</span>
+            </label>
+            <label class="hud-check has-tip" data-i18n-tip="autoAcceptTip">
+              <input id="client-auto-accept" type="checkbox" checked />
+              <span class="check-box"></span>
+              <span data-i18n="autoAcceptFiles">Auto-Accept Files</span>
+            </label>
+          </div>
+
+          <div class="client-res-bar">
+            <div class="res-info">
+              <span class="tele-label" data-i18n="currentScreen">Screen</span>
+              <strong id="client-res-readout">...</strong>
+            </div>
+            <button id="btn-client-sync-res" class="hud-btn small cyan" data-i18n="adjustRes" data-i18n-tip="adjustResTip">
+              Adjust to Current Resolution
+            </button>
+          </div>
+
+          <div class="client-res-bar">
+            <div class="res-info">
+              <span class="tele-label" data-i18n="fileBridgeLabel">File Bridge</span>
+            </div>
+            <div class="header-actions">
+              <button id="btn-client-send-file" class="hud-btn small cyan" data-i18n="sendFileHost">
+                Send File to Host
+              </button>
+              <button id="btn-client-open-recv" class="hud-btn small" data-i18n="receivedFiles">
+                Received Files
+              </button>
+            </div>
+          </div>
+
+          <div id="client-offers-box" class="offers-box hidden"></div>
+
+          <div id="client-transfer-box" class="transfer-panel-inline hidden">
+            <div class="transfer-head">
+              <span class="settings-title" data-i18n="fileBridgeTitle">File Transfer Bridge</span>
+              <button id="btn-client-tx-clear" class="hud-btn tiny" data-i18n="clearDone">Clear</button>
+            </div>
+            <div id="client-transfer-list" class="transfer-list"></div>
+          </div>
+
+          <button id="btn-client-toggle" class="hud-btn cyan full-width" data-i18n="connectHost">
+            Connect
+          </button>
+        </section>
+      </div>
+
+      <section id="client-log-panel" class="hud-panel log-panel">
+        <div class="log-header">
+          <div class="log-title-line">
+            <span data-i18n="activityLog">Activity Log</span>
+            <span class="sep">&middot;</span>
+            <span id="client-active-badge">Control: Standby</span>
+            <span class="sep">&middot;</span>
+            <span id="client-awake-badge">Keep-Awake: Off</span>
+            <span class="sep">&middot;</span>
+            <span id="client-tr-badge">Link: --</span>
+          </div>
+          <div class="log-controls">
+            <div id="client-pps-bars" class="pps-meter"></div>
+            <button id="btn-client-log-toggle" class="hud-btn tiny" data-i18n="collapse">Collapse</button>
+          </div>
+        </div>
+        <div class="timeline-ruler" aria-hidden="true"></div>
+        <div id="client-logs" class="log-box"></div>
+      </section>
+    </main>
+
+    <!-- ================= RIGHT-CLICK CONTEXT MENU ================= -->
+    <div id="ctx-menu" class="ctx-menu hidden">
+      <div id="ctx-header" class="ctx-header">Client</div>
+      <button id="ctx-send-file" class="ctx-item cyan">Send File via TCP...</button>
+      <button id="ctx-edit" class="ctx-item">Edit Client</button>
+      <button id="ctx-delete" class="ctx-item danger">Delete Client</button>
+    </div>
+
+    <!-- ================= ADD / EDIT CLIENT MODAL ================= -->
+    <div id="client-modal" class="modal hidden">
+      <div class="modal-backdrop"></div>
+      <div class="modal-content hud-panel bracketed">
+        <div class="panel-header">
+          <h3 id="modal-title">Edit Client</h3>
+          <button id="btn-modal-x" class="win-btn close small-x">&#10005;</button>
+        </div>
+
+        <input id="edit-id" type="hidden" />
+
+        <div class="field">
+          <label for="edit-name" data-i18n="screenNameLabel">Screen Name</label>
+          <input id="edit-name" type="text" placeholder="Windows-Laptop" />
+        </div>
+
+        <div class="field">
+          <label for="edit-host" data-i18n="ipOrHostLabel">IP or Hostname (* for any)</label>
+          <input id="edit-host" type="text" placeholder="192.168.1.42" />
+        </div>
+
+        <div class="modal-two-col">
+          <div class="field">
+            <label for="edit-width" data-i18n="widthLabel">Width (px)</label>
+            <input id="edit-width" type="number" min="640" max="15360" value="1920" />
+          </div>
+          <div class="field">
+            <label for="edit-height" data-i18n="heightLabel">Height (px)</label>
+            <input id="edit-height" type="number" min="480" max="8640" value="1080" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="edit-dead-corner" class="has-tip" data-i18n="deadCornerOverride" data-i18n-tip="deadCornerTip">Dead Corner Override (px)</label>
+          <input id="edit-dead-corner" type="number" min="0" max="200" data-i18n-ph="defaultPh" placeholder="Default" />
+        </div>
+
+        <div class="settings-block">
+          <div class="settings-title" data-i18n="mouseProfileTitle">Mouse Profile</div>
+          <div class="modal-two-col">
+            <div class="field">
+              <label for="edit-sens" class="has-tip" data-i18n="sensLabel" data-i18n-tip="sensTip">Sens</label>
+              <input id="edit-sens" type="number" step="0.1" min="0.2" max="6.0" value="1.6" />
+            </div>
+            <div class="field">
+              <label for="edit-accel" class="has-tip" data-i18n="accelLabel" data-i18n-tip="accelTip">Accel</label>
+              <input id="edit-accel" type="number" step="0.05" min="0.0" max="3.0" value="0.35" />
+            </div>
+            <div class="field">
+              <label for="edit-smooth" class="has-tip" data-i18n="smoothLabel" data-i18n-tip="smoothTip">Smooth</label>
+              <input id="edit-smooth" type="number" step="0.05" min="0.0" max="0.8" value="0.0" />
+            </div>
+            <div class="field">
+              <label for="edit-scroll" class="has-tip" data-i18n="scrollLabel" data-i18n-tip="scrollTip">Scroll</label>
+              <input id="edit-scroll" type="number" step="0.1" min="0.2" max="3.0" value="1.0" />
+            </div>
+          </div>
+        </div>
+
+        <label class="hud-check">
+          <input id="edit-enabled" type="checkbox" checked />
+          <span class="check-box"></span>
+          <span data-i18n="clientEnabled">Enabled</span>
+        </label>
+
+        <div class="modal-actions">
+          <button id="btn-modal-cancel" class="hud-btn" data-i18n="cancel">Cancel</button>
+          <button id="btn-modal-save" class="hud-btn cyan" data-i18n="saveClient">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ================= SETTINGS MODAL ================= -->
+    <div id="settings-modal" class="modal hidden">
+      <div class="modal-backdrop"></div>
+      <div class="modal-content hud-panel bracketed">
+        <div class="panel-header">
+          <h3 data-i18n="settingsTitle">Settings</h3>
+          <button id="btn-settings-close" class="win-btn close small-x">&#10005;</button>
+        </div>
+
+        <div class="settings-block">
+          <div class="settings-title" data-i18n="fwSectionTitle">Windows Firewall (UDP + TCP)</div>
+          <div class="sub" data-i18n="fwSectionDesc">Requires Administrator privileges (or UAC approval) to allow this port.</div>
+          <div class="settings-btn-row">
+            <button id="btn-settings-fw-reg" class="hud-btn small cyan" data-i18n="registerFw">Register Firewall</button>
+            <button id="btn-settings-fw-copy" class="hud-btn small" data-i18n="copyNetsh">Copy Command</button>
+          </div>
+          <div id="settings-fw-feedback" class="feedback-line"></div>
+        </div>
+
+        <div class="settings-block">
+          <div class="settings-title" data-i18n="startupSectionTitle">Startup &amp; Tray</div>
+          <div class="sub" data-i18n="startupSectionDesc">Launch automatically in tray with saved config. Use &#9662; for tray and &#10005; to exit.</div>
+          <div class="settings-btn-row">
+            <button id="btn-settings-autostart" class="hud-btn small toggle-btn">Startup Tray: Off</button>
+          </div>
+        </div>
+
+        <div class="settings-block">
+          <div class="settings-title" data-i18n="portableSectionTitle">Portable Files &amp; Branding</div>
+          <div id="config-path-label" class="path-readout"></div>
+          <div class="sub" data-i18n="portableSectionDesc">Edit brand.json or replace brand-icon.png beside the executable to customize branding.</div>
+        </div>
+
+        <div class="modal-actions">
+          <button id="btn-settings-ok" class="hud-btn cyan" data-i18n="close">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="i18n.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

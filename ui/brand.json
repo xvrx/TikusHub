@@ -1,0 +1,23 @@
+{
+  "appName": "TikusHub",
+  "windowTitle": "TikusHub",
+  "trayTooltip": "TikusHub",
+  "iconPath": "brand-icon.png",
+  "fonts": {
+    "mono": "'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace",
+    "display": "'Chakra Petch', 'Rajdhani', 'Segoe UI', sans-serif"
+  },
+  "theme": {
+    "--bg-canvas": "#060B09",
+    "--bg-panel": "#0A1310",
+    "--bg-input": "#050907",
+    "--border-dim": "#163326",
+    "--border-active": "#4ADE80",
+    "--accent-cyan": "#00D8FF",
+    "--accent-amber": "#F59E0B",
+    "--accent-danger": "#EF4444",
+    "--text-primary": "#78F59B",
+    "--text-bright": "#E2FCEF",
+    "--text-muted": "#3E6B56"
+  }
+}

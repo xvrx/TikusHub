@@ -1,0 +1,108 @@
+================================================================================
+SYNERGYUDP — UI/UX DESIGN SPECIFICATION & ARCHITECTURE PLAN
+Theme: Sci-Fi Tactical HUD (FUI / Vector Telemetry)
+Target Runtime: Windows WebView2 (Borderless Custom Chrome)
+================================================================================
+
+1. VISUAL IDENTITY & AESTHETIC DIRECTION
+--------------------------------------------------------------------------------
+- Core Style: Flat, razor-sharp, vector-driven Fantasy User Interface (FUI) /
+  Tactical Telemetry HUD.
+- Geometry: Zero drop shadows, zero rounded pill cards. Crisp 0px-2px corners,
+  1px wireframe borders, thick L-shaped corner brackets, and crosshair ticks.
+- Visual Hierarchy: High-contrast telemetry readouts in uppercase monospace,
+  segmented block meters, and active cyan highlights on an obsidian canvas.
+
+2. COLOR SYSTEM (CSS TOKENS)
+--------------------------------------------------------------------------------
+--bg-canvas:          #060B09   /* Deep Obsidian Black (Primary Background) */
+--bg-panel:           #0A1310   /* Dark Forest Charcoal (Module Surfaces) */
+--bg-input:           #050907   /* Recessed Terminal Input Track */
+
+--border-dim:         #163326   /* Inactive Wireframe / Grid Lines */
+--border-active:      #4ADE80   /* Primary Phosphor Mint Frame & Brackets */
+--accent-cyan:        #00D8FF   /* Interactive Focus, Active Edges, Selection */
+--accent-amber:       #F59E0B   /* Dead Corner Indicators / Warnings */
+
+--text-primary:       #78F59B   /* Phosphor Mint Green (Primary Readouts) */
+--text-bright:        #E2FCEF   /* High-Contrast Data Values */
+--text-muted:         #3E6B56   /* Secondary Labels & Inactive States */
+
+3. TYPOGRAPHY
+--------------------------------------------------------------------------------
+- Primary UI / Telemetry Font: 'JetBrains Mono', 'Consolas', monospace
+- Display Header Font: 'Chakra Petch', 'Rajdhani', sans-serif (Uppercase, wide
+  letter-spacing: 0.08em - 0.12em)
+- Numeric Formatting: font-variant-numeric: tabular-nums (prevents jitter on
+  live latency, IP addresses, and coordinates).
+
+4. CUSTOM WINDOW CHROME & TITLE BAR ARCHITECTURE (WEBVIEW2)
+--------------------------------------------------------------------------------
+- Default Windows Title Bar: Hidden (using native borderless frame extension
+  via DwmExtendFrameIntoClientArea + WM_NCCALCSIZE to preserve 1px OS drop
+  shadow, edge resizing, and Windows 11 Snap Layouts).
+- Custom Top Bar (Height: 38px):
+  * CSS Drag Region: Entire top bar uses `-webkit-app-region: drag;`
+  * Interactive Controls: All buttons/toggles inside the bar override with
+    `-webkit-app-region: no-drag;`
+  * Left Zone: App Title `SYNERGYUDP` + angled wireframe badge `[PORTABLE]`
+  * Center Zone: System Header `SYSTEM INTERFACE: SYNERGY-UDP SEAMLESS KVM`
+    with live telemetry sub-line (`STATUS: ACTIVE // LATENCY: 1MS`)
+  * Right Zone (Pinned Far-Right in Standard OS Order):
+    - `[SETTINGS]` button (toggles advanced network drawer)
+    - `[ _ ]` Minimize (or Minimize to System Tray if Tray mode is active)
+    - `[ □ ]` Maximize / Restore
+    - `[ × ]` Close Application (with glowing crimson/amber hover state)
+
+5. SCREEN LAYOUT & COMPONENT BREAKDOWN
+--------------------------------------------------------------------------------
+A. GLOBAL CONTROL RIBBON (Below Title Bar)
+   - Mode Switcher: Sharp rectangular wireframe toggle `[ HOST ]` / `[ CLIENT ]`
+     (Active state uses solid cyan fill with dark text; inactive uses 1px border).
+   - Quick Hotkey Badges: `PANIC: [CTRL+ALT+HOME]` and `LOCK: [SCROLLLOCK]`
+     styled as crisp keycap frames.
+   - Server Action & IP Readout:
+     * Live IP telemetry bar (`IP // 10.2.9.174:24800`) with one-click copy.
+     * Status indicator LED (`SERVER RUNNING` / `STOPPED`) + `[START/STOP SERVER]`.
+
+B. HOST VIEW (PRIMARY WORKSPACE)
+   - Screen Layout Canvas (Left ~65% Width):
+     * Dot-matrix tactical grid with subtle concentric radar rings and center
+       crosshairs.
+     * `HOST (1600x900)` node styled as a targeting reticle with L-brackets,
+       corner coordinate readouts, glowing cyan active border edges, and
+       amber dead-corner markers.
+     * `[CENTER]` reticle snap button in top-right of canvas frame.
+   - Right Telemetry Column (~35% Width):
+     * Top Module — Network & Delay Specs: Segmented block meters for `DELAY (ms)`
+       and `DEAD CORNER (px)`, plus compact terminal inputs for `UDP PORT`,
+       `PASSWORD`, `CLIPBOARD`, and `TRAY`.
+     * Bottom Module — Client Whitelist: Stacked rectangular cards with a thick
+       vertical left accent bar (cyan for connected, dim green for idle) and
+       `[+ ADD CLIENT]` wireframe button.
+
+C. CLIENT VIEW (FOCUSED CONNECTION HUD)
+   - Centered tactical terminal module (`max-width: 560px`) framed with corner
+     brackets to eliminate dead screen space.
+   - Fields: `HOST IP / HOSTNAME`, `UDP PORT`, `PASSWORD`, `SCREEN NAME`.
+   - Toggles: Segmented binary switches for `CLIPBOARD SYNC` and `AUTO-RECONNECT`.
+   - Primary Trigger: Full-width `[ CONNECT TO HOST ]` wireframe action bar.
+
+D. BOTTOM TELEMETRY FOOTER (COLLAPSIBLE ACTIVITY LOG)
+   - Styled like a tactical timeline ruler with tick marks along the top edge.
+   - Displays real-time connection events in uppercase monospace, plus a
+     right-aligned packet activity bar meter and `[EXPAND/COLLAPSE]` toggle.
+
+6. IMPLEMENTATION CHECKLIST
+--------------------------------------------------------------------------------
+[ ] Implement native Win32/C#/C++ borderless window wrapper (WM_NCCALCSIZE +
+    WM_NCHITTEST for dragging and Snap Layouts).
+[ ] Apply CSS `-webkit-app-region: drag` to custom top HUD bar and `no-drag`
+    to custom `[ _ ]`, `[ □ ]`, `[ × ]` window controls.
+[ ] Build CSS variable token sheet (`theme-hud.css`) with phosphor green and
+    cyan palette + tabular monospace typography.
+[ ] Convert Screen Layout Canvas nodes and edges into SVG/HTML reticle blocks
+    with dynamic cyan (active) and amber (dead-corner) edge states.
+[ ] Add Tray-minimize confirmation/behavior so closing vs. minimizing to tray
+    is unmistakable for background KVM operation.
+================================================================================
