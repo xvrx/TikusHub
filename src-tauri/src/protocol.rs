@@ -72,6 +72,19 @@ pub enum PacketPayload {
         filename: String,
         size: u64,
     },
+    /// Host notifies Client that a normalized TLV clipboard bundle (text/HTML/RTF/XML/PNG)
+    /// is ready to pull asynchronously over the dedicated `THCB` TCP channel.
+    ClipboardOffer {
+        clip_id: u64,
+        total_bytes: u32,
+        sha256: [u8; 32],
+    },
+    /// Host notifies Client that copied file-drop entries (`CF_HDROP` / `text/uri-list`) are
+    /// ready to stream via `THFT` and place onto the receiver's OS clipboard.
+    ClipboardFilesOffer {
+        batch_id: u64,
+        files: Vec<(u64, String, u64)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -213,6 +226,27 @@ impl Packet {
                 write_str(&mut buf, filename);
                 buf.extend_from_slice(&size.to_le_bytes());
             }
+            PacketPayload::ClipboardOffer {
+                clip_id,
+                total_bytes,
+                sha256,
+            } => {
+                buf.push(18);
+                buf.extend_from_slice(&clip_id.to_le_bytes());
+                buf.extend_from_slice(&total_bytes.to_le_bytes());
+                buf.extend_from_slice(sha256);
+            }
+            PacketPayload::ClipboardFilesOffer { batch_id, files } => {
+                buf.push(19);
+                buf.extend_from_slice(&batch_id.to_le_bytes());
+                let count = files.len().min(u16::MAX as usize) as u16;
+                buf.extend_from_slice(&count.to_le_bytes());
+                for (tid, fname, size) in files.iter().take(count as usize) {
+                    buf.extend_from_slice(&tid.to_le_bytes());
+                    write_str(&mut buf, fname);
+                    buf.extend_from_slice(&size.to_le_bytes());
+                }
+            }
         }
         buf
     }
@@ -342,6 +376,28 @@ impl Packet {
                     filename,
                     size,
                 }
+            }
+            18 => {
+                let clip_id = read_u64(&mut cursor)?;
+                let total_bytes = read_u32(&mut cursor)?;
+                let sha256 = read_bytes::<32>(&mut cursor)?;
+                PacketPayload::ClipboardOffer {
+                    clip_id,
+                    total_bytes,
+                    sha256,
+                }
+            }
+            19 => {
+                let batch_id = read_u64(&mut cursor)?;
+                let count = read_u16(&mut cursor)? as usize;
+                let mut files = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    let tid = read_u64(&mut cursor)?;
+                    let fname = read_str(&mut cursor)?;
+                    let size = read_u64(&mut cursor)?;
+                    files.push((tid, fname, size));
+                }
+                PacketPayload::ClipboardFilesOffer { batch_id, files }
             }
             other => anyhow::bail!("unknown message type {other}"),
         };
@@ -504,5 +560,32 @@ mod tests {
         let bytes = pkt.encode();
         let decoded = Packet::decode(&bytes).unwrap();
         assert_eq!(pkt, decoded);
+    }
+
+    #[test]
+    fn roundtrip_clipboard_offers() {
+        let p1 = Packet::new(
+            200,
+            true,
+            PacketPayload::ClipboardOffer {
+                clip_id: 42,
+                total_bytes: 8192,
+                sha256: [0xAB; 32],
+            },
+        );
+        assert_eq!(Packet::decode(&p1.encode()).unwrap(), p1);
+
+        let p2 = Packet::new(
+            201,
+            true,
+            PacketPayload::ClipboardFilesOffer {
+                batch_id: 99,
+                files: vec![
+                    (1, "report.xlsx".into(), 50_000),
+                    (2, "chart.png".into(), 120_000),
+                ],
+            },
+        );
+        assert_eq!(Packet::decode(&p2.encode()).unwrap(), p2);
     }
 }

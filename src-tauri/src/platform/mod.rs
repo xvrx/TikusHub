@@ -314,6 +314,7 @@ pub fn get_clipboard_sequence() -> u32 {
     }
 }
 
+#[allow(dead_code)]
 pub fn get_clipboard_text_reliable() -> Option<String> {
     for attempt in 0..8 {
         if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -330,6 +331,7 @@ pub fn get_clipboard_text_reliable() -> Option<String> {
     None
 }
 
+#[allow(dead_code)]
 pub fn set_clipboard_text_reliable(text: &str) -> bool {
     for attempt in 0..8 {
         if let Ok(mut cb) = arboard::Clipboard::new() {

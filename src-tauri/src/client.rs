@@ -1,3 +1,7 @@
+use crate::clipboard::{
+    self, ClipboardBridgeState, ClipboardBundle, ClipboardEntry, ClipboardSnapshot,
+    MAX_CLIPBOARD_DROP_FILES, MAX_CLIPBOARD_DROP_TOTAL_BYTES, MIME_TEXT_UTF8,
+};
 use crate::config::{ClientConfig, TransportMode};
 use crate::file_bridge::{self, FileBridgeState, IncomingFileOffer, TCP_MAGIC_KVM};
 use crate::keycodes::CanonicalKey;
@@ -130,6 +134,7 @@ impl ClientEngine {
         &self,
         cfg: ClientConfig,
         bridge: Arc<FileBridgeState>,
+        clip_bridge: Arc<ClipboardBridgeState>,
     ) -> anyhow::Result<()> {
         if self.connected.load(Ordering::SeqCst) || self.connecting.load(Ordering::SeqCst) {
             return Ok(());
@@ -155,7 +160,7 @@ impl ClientEngine {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClientCmd>(8);
         *self.cmd_tx.write() = Some(cmd_tx);
 
-        let (clip_out_tx, mut clip_out_rx) = mpsc::unbounded_channel::<String>();
+        let (clip_snap_tx, mut clip_snap_rx) = mpsc::unbounded_channel::<ClipboardSnapshot>();
 
         let connected = Arc::clone(&self.connected);
         let connecting = Arc::clone(&self.connecting);
@@ -169,14 +174,18 @@ impl ClientEngine {
         let logs = Arc::clone(&self.logs);
         let seq = Arc::clone(&self.seq);
 
-        let push_log = move |msg: String| {
-            let mut l = logs.write();
-            l.push(msg);
-            if l.len() > 140 {
-                let drain = l.len() - 140;
-                l.drain(0..drain);
-            }
+        let push_log_arc: Arc<dyn Fn(String) + Send + Sync> = {
+            let logs_c = Arc::clone(&logs);
+            Arc::new(move |msg: String| {
+                let mut l = logs_c.write();
+                l.push(msg);
+                if l.len() > 140 {
+                    let drain = l.len() - 140;
+                    l.drain(0..drain);
+                }
+            })
         };
+        let push_log = Arc::clone(&push_log_arc);
 
         let bounds = platform::get_virtual_screen_bounds();
         screen_width.store(bounds.width, Ordering::Relaxed);
@@ -330,7 +339,8 @@ impl ClientEngine {
             let mut keep_awake_guard: Option<KeepAwakeGuard> = None;
 
             let last_clip_seq = Arc::new(AtomicU32::new(platform::get_clipboard_sequence()));
-            let last_clip_text = Arc::new(RwLock::new(String::new()));
+            let mut pending_file_drop: Option<(Vec<std::path::PathBuf>, [u8; 32], u64)> = None;
+            let mut clip_poll_ticks: u32 = 0;
 
             let release_all_held = |keys: &mut HashSet<CanonicalKey>, buttons: &mut HashSet<u8>| {
                 for k in keys.drain() {
@@ -428,12 +438,58 @@ impl ClientEngine {
                                     let cur_seq = platform::get_clipboard_sequence();
                                     if cur_seq == 0 || cur_seq != last_clip_seq.load(Ordering::Relaxed) {
                                         last_clip_seq.store(cur_seq, Ordering::Relaxed);
-                                        let tx_cb = clip_out_tx.clone();
+                                        let tx_cb = clip_snap_tx.clone();
                                         tokio::task::spawn_blocking(move || {
-                                            if let Some(txt) = platform::get_clipboard_text_reliable() {
-                                                let _ = tx_cb.send(txt);
+                                            if let Some(snap) = clipboard::read_os_clipboard() {
+                                                let _ = tx_cb.send(snap);
                                             }
                                         });
+                                    }
+
+                                    // Stream copied Explorer files (`CF_HDROP`) to Host over THFT on ScreenLeave!
+                                    if let Some((paths, drop_hash, total_bytes)) = pending_file_drop.take() {
+                                        if !clip_bridge.is_known_hash(&drop_hash) {
+                                            if paths.len() > MAX_CLIPBOARD_DROP_FILES
+                                                || total_bytes > MAX_CLIPBOARD_DROP_TOTAL_BYTES
+                                            {
+                                                clip_bridge.remember_hash(drop_hash);
+                                                push_log(format!(
+                                                    "Clipboard File-Drop skipped ({} file(s), {} MB > 250 MB limit — use Send File to Host)",
+                                                    paths.len(),
+                                                    total_bytes / (1024 * 1024)
+                                                ));
+                                            } else {
+                                                clip_bridge.remember_hash(drop_hash);
+                                                let batch_id = rand::random::<u64>();
+                                                let batch_total = paths.len() as u32;
+                                                let ip = cfg.server_ip.clone();
+                                                let port = cfg.port;
+                                                let pw = cfg.password.clone();
+                                                let sname = cfg.screen_name.clone();
+                                                let b = Arc::clone(&bridge);
+                                                let log_c = Arc::clone(&push_log_arc);
+                                                push_log(format!(
+                                                    "Clipboard File-Drop -> Host: streaming {batch_total} file(s) via TCP"
+                                                ));
+                                                tokio::spawn(async move {
+                                                    for p in paths {
+                                                        if let Err(e) = file_bridge::client_push_file_with_batch(
+                                                            ip.clone(),
+                                                            port,
+                                                            pw.clone(),
+                                                            sname.clone(),
+                                                            p,
+                                                            Arc::clone(&b),
+                                                            Some((batch_id, batch_total)),
+                                                        )
+                                                        .await
+                                                        {
+                                                            log_c(format!("[Error] Clipboard File-Drop: {e}"));
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                                 push_log("CONTROL LEFT SCREEN // CURSOR HIDDEN".into());
@@ -491,20 +547,19 @@ impl ClientEngine {
                                 }
                             }
                             PacketPayload::ClipboardText { text } => {
-                                if cfg.clipboard_sync {
-                                    let should_apply = {
-                                        let mut guard = last_clip_text.write();
-                                        if *guard != text {
-                                            *guard = text.clone();
-                                            true
-                                        } else {
-                                            false
-                                        }
+                                if cfg.clipboard_sync && !text.is_empty() {
+                                    let bundle = ClipboardBundle {
+                                        entries: vec![ClipboardEntry {
+                                            mime: MIME_TEXT_UTF8.into(),
+                                            data: text.into_bytes(),
+                                        }],
                                     };
-                                    if should_apply {
+                                    let hash = bundle.sha256();
+                                    if !clip_bridge.is_known_hash(&hash) {
+                                        clip_bridge.remember_hash(hash);
                                         let seq_ref = Arc::clone(&last_clip_seq);
                                         tokio::task::spawn_blocking(move || {
-                                            if platform::set_clipboard_text_reliable(&text) {
+                                            if clipboard::write_os_clipboard_bundle(&bundle) {
                                                 seq_ref.store(
                                                     platform::get_clipboard_sequence(),
                                                     Ordering::Relaxed,
@@ -512,6 +567,97 @@ impl ClientEngine {
                                             }
                                         });
                                     }
+                                }
+                            }
+                            PacketPayload::ClipboardOffer { clip_id, sha256, .. } => {
+                                if cfg.clipboard_sync && !clip_bridge.is_known_hash(&sha256) {
+                                    let ip = cfg.server_ip.clone();
+                                    let port = cfg.port;
+                                    let pw = cfg.password.clone();
+                                    let cb_state = Arc::clone(&clip_bridge);
+                                    let seq_ref = Arc::clone(&last_clip_seq);
+                                    let log_c = Arc::clone(&push_log_arc);
+                                    tokio::spawn(async move {
+                                        match clipboard::client_pull_clipboard(ip, port, pw, clip_id).await {
+                                            Ok((bundle, hash, compressed)) => {
+                                                if !cb_state.is_known_hash(&hash) {
+                                                    let summary = bundle.summary();
+                                                    cb_state.remember_hash(hash);
+                                                    let applied = tokio::task::spawn_blocking(move || {
+                                                        clipboard::write_os_clipboard_bundle(&bundle)
+                                                    })
+                                                    .await
+                                                    .unwrap_or(false);
+                                                    if applied {
+                                                        seq_ref.store(
+                                                            platform::get_clipboard_sequence(),
+                                                            Ordering::Relaxed,
+                                                        );
+                                                        let comp_tag = if compressed { " [zip]" } else { "" };
+                                                        log_c(format!("Clipboard Sync <- Host: {summary}{comp_tag}"));
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                log_c(format!("[Warning] Clipboard TCP pull failed: {e}"));
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            PacketPayload::ClipboardFilesOffer { files, .. } => {
+                                if cfg.clipboard_sync && !files.is_empty() {
+                                    let count = files.len();
+                                    push_log(format!(
+                                        "Clipboard File-Drop <- Host: receiving {count} file(s) via TCP"
+                                    ));
+                                    let ip = cfg.server_ip.clone();
+                                    let port = cfg.port;
+                                    let pw = cfg.password.clone();
+                                    let b = Arc::clone(&bridge);
+                                    let cb_state = Arc::clone(&clip_bridge);
+                                    let seq_ref = Arc::clone(&last_clip_seq);
+                                    let log_c = Arc::clone(&push_log_arc);
+                                    tokio::spawn(async move {
+                                        let mut saved_paths = Vec::new();
+                                        for (tid, fname, size) in files {
+                                            match file_bridge::client_pull_file(
+                                                ip.clone(),
+                                                port,
+                                                pw.clone(),
+                                                tid,
+                                                fname,
+                                                size,
+                                                Arc::clone(&b),
+                                            )
+                                            .await
+                                            {
+                                                Ok(p) => saved_paths.push(p),
+                                                Err(e) => {
+                                                    log_c(format!("[Error] Clipboard File-Drop pull failed: {e}"));
+                                                }
+                                            }
+                                        }
+                                        if !saved_paths.is_empty() {
+                                            let got = saved_paths.len();
+                                            let (drop_hash, _) = clipboard::hash_file_drop_paths(&saved_paths);
+                                            cb_state.remember_hash(drop_hash);
+                                            let ok = tokio::task::spawn_blocking(move || {
+                                                clipboard::write_os_clipboard_files(&saved_paths)
+                                            })
+                                            .await
+                                            .unwrap_or(false);
+                                            if ok {
+                                                seq_ref.store(
+                                                    platform::get_clipboard_sequence(),
+                                                    Ordering::Relaxed,
+                                                );
+                                                log_c(format!(
+                                                    "Clipboard File-Drop <- Host: {got} file(s) ready to paste (Ctrl+V)"
+                                                ));
+                                            }
+                                        }
+                                    });
                                 }
                             }
                             PacketPayload::FileOffer { transfer_id, filename, size } => {
@@ -626,31 +772,96 @@ impl ClientEngine {
                             }
                         }
                     }
-                    Some(new_clip) = clip_out_rx.recv() => {
+                    Some(snap) = clip_snap_rx.recv() => {
                         if connected.load(Ordering::SeqCst) {
-                            let changed = {
-                                let mut guard = last_clip_text.write();
-                                if *guard != new_clip && !new_clip.is_empty() {
-                                    *guard = new_clip.clone();
-                                    true
-                                } else {
-                                    false
+                            match snap {
+                                ClipboardSnapshot::Bundle { bundle, hash } => {
+                                    if !clip_bridge.is_known_hash(&hash) {
+                                        pending_file_drop = None;
+                                        let summary = bundle.summary();
+                                        match bundle.encode_wire() {
+                                            Ok((wire, digest, compressed)) => {
+                                                clip_bridge.remember_hash(digest);
+                                                let ip = cfg.server_ip.clone();
+                                                let port = cfg.port;
+                                                let pw = cfg.password.clone();
+                                                let sname = cfg.screen_name.clone();
+                                                let log_c = Arc::clone(&push_log_arc);
+                                                let comp_tag = if compressed { " [zip]" } else { "" };
+                                                tokio::spawn(async move {
+                                                    match clipboard::client_push_clipboard(ip, port, pw, sname, wire).await {
+                                                        Ok(()) => {
+                                                            log_c(format!("Clipboard Sync -> Host: {summary}{comp_tag}"));
+                                                        }
+                                                        Err(e) => {
+                                                            log_c(format!("[Warning] Clipboard TCP push failed: {e}"));
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                            Err(e) => {
+                                                push_log(format!("[Warning] Clipboard encode skipped: {e}"));
+                                            }
+                                        }
+                                    }
                                 }
-                            };
-                            if changed {
-                                send_out!(true, PacketPayload::ClipboardText { text: new_clip });
+                                ClipboardSnapshot::FileDrop { paths, hash, total_bytes } => {
+                                    if !clip_bridge.is_known_hash(&hash) {
+                                        if !active_here.load(Ordering::SeqCst) {
+                                            // Cursor already left Client (just caught late on ScreenLeave read) -> stream now!
+                                            if paths.len() <= MAX_CLIPBOARD_DROP_FILES
+                                                && total_bytes <= MAX_CLIPBOARD_DROP_TOTAL_BYTES
+                                            {
+                                                clip_bridge.remember_hash(hash);
+                                                let batch_id = rand::random::<u64>();
+                                                let batch_total = paths.len() as u32;
+                                                let ip = cfg.server_ip.clone();
+                                                let port = cfg.port;
+                                                let pw = cfg.password.clone();
+                                                let sname = cfg.screen_name.clone();
+                                                let b = Arc::clone(&bridge);
+                                                let log_c = Arc::clone(&push_log_arc);
+                                                push_log(format!(
+                                                    "Clipboard File-Drop -> Host: streaming {batch_total} file(s) via TCP"
+                                                ));
+                                                tokio::spawn(async move {
+                                                    for p in paths {
+                                                        if let Err(e) = file_bridge::client_push_file_with_batch(
+                                                            ip.clone(),
+                                                            port,
+                                                            pw.clone(),
+                                                            sname.clone(),
+                                                            p,
+                                                            Arc::clone(&b),
+                                                            Some((batch_id, batch_total)),
+                                                        )
+                                                        .await
+                                                        {
+                                                            log_c(format!("[Error] Clipboard File-Drop: {e}"));
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        } else {
+                                            pending_file_drop = Some((paths, hash, total_bytes));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                     _ = clip_interval.tick() => {
                         if cfg.clipboard_sync && connected.load(Ordering::SeqCst) {
+                            clip_poll_ticks = clip_poll_ticks.wrapping_add(1);
                             let cur_seq = platform::get_clipboard_sequence();
-                            if cur_seq != 0 && cur_seq != last_clip_seq.load(Ordering::Relaxed) {
+                            let should_read = (cur_seq != 0 && cur_seq != last_clip_seq.load(Ordering::Relaxed))
+                                || (cur_seq == 0 && clip_poll_ticks % 4 == 0);
+                            if should_read {
                                 last_clip_seq.store(cur_seq, Ordering::Relaxed);
-                                let tx_cb = clip_out_tx.clone();
+                                let tx_cb = clip_snap_tx.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    if let Some(txt) = platform::get_clipboard_text_reliable() {
-                                        let _ = tx_cb.send(txt);
+                                    if let Some(snap) = clipboard::read_os_clipboard() {
+                                        let _ = tx_cb.send(snap);
                                     }
                                 });
                             }

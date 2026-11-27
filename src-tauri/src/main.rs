@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod client;
+mod clipboard;
 mod config;
 mod file_bridge;
 mod geometry;
@@ -13,6 +14,7 @@ mod webview2_loader;
 mod win_service;
 
 use client::{ClientEngine, ClientStatus};
+use clipboard::ClipboardBridgeState;
 use config::{
     brand_icon_data_url, load_brand_config, load_brand_icon_bytes, load_config,
     portable_config_path, save_config, AppConfig, AppMode, BrandConfig, ClientConfig,
@@ -33,6 +35,7 @@ struct AppState {
     host: Arc<HostEngine>,
     client: Arc<ClientEngine>,
     file_bridge: Arc<FileBridgeState>,
+    clip_bridge: Arc<ClipboardBridgeState>,
 }
 
 #[tauri::command]
@@ -180,7 +183,11 @@ async fn start_host(state: State<'_, AppState>) -> Result<(), String> {
     state.client.disconnect().await;
     state
         .host
-        .start(Arc::clone(&state.config), Arc::clone(&state.file_bridge))
+        .start(
+            Arc::clone(&state.config),
+            Arc::clone(&state.file_bridge),
+            Arc::clone(&state.clip_bridge),
+        )
         .await
         .map_err(|e| e.to_string())
 }
@@ -212,7 +219,11 @@ async fn connect_client(state: State<'_, AppState>, cfg: ClientConfig) -> Result
     }
     state
         .client
-        .connect(cfg, Arc::clone(&state.file_bridge))
+        .connect(
+            cfg,
+            Arc::clone(&state.file_bridge),
+            Arc::clone(&state.clip_bridge),
+        )
         .await
         .map_err(|e| e.to_string())
 }
@@ -445,6 +456,7 @@ fn main() {
     let host_engine = Arc::new(HostEngine::new());
     let client_engine = Arc::new(ClientEngine::new());
     let file_bridge_state = Arc::new(FileBridgeState::new());
+    let clip_bridge_state = Arc::new(ClipboardBridgeState::new());
 
     if duplicate_instance {
         let warn = "[Warning] Another TikusHub instance is already running (check System Tray). Binding the same port will conflict.";
@@ -459,6 +471,7 @@ fn main() {
         host: Arc::clone(&host_engine),
         client: Arc::clone(&client_engine),
         file_bridge: Arc::clone(&file_bridge_state),
+        clip_bridge: Arc::clone(&clip_bridge_state),
     };
 
     let tray_tooltip = if brand.tray_tooltip.is_empty() {
@@ -471,6 +484,7 @@ fn main() {
     let host_for_setup = Arc::clone(&host_engine);
     let client_for_setup = Arc::clone(&client_engine);
     let bridge_for_setup = Arc::clone(&file_bridge_state);
+    let clip_for_setup = Arc::clone(&clip_bridge_state);
     let host_for_tray = Arc::clone(&host_engine);
     let client_for_tray = Arc::clone(&client_engine);
 
@@ -549,15 +563,16 @@ fn main() {
                 let host_ref = Arc::clone(&host_for_setup);
                 let client_ref = Arc::clone(&client_for_setup);
                 let bridge_ref = Arc::clone(&bridge_for_setup);
+                let clip_ref = Arc::clone(&clip_for_setup);
                 tauri::async_runtime::spawn(async move {
                     let mode = cfg_ref.read().mode.clone();
                     match mode {
                         AppMode::Host => {
-                            let _ = host_ref.start(cfg_ref, bridge_ref).await;
+                            let _ = host_ref.start(cfg_ref, bridge_ref, clip_ref).await;
                         }
                         AppMode::Client => {
                             let ccfg = cfg_ref.read().client.clone();
-                            let _ = client_ref.connect(ccfg, bridge_ref).await;
+                            let _ = client_ref.connect(ccfg, bridge_ref, clip_ref).await;
                         }
                     }
                 });

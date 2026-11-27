@@ -2,6 +2,7 @@
 //! Supports both Host -> Client (`Offer` + `Pull`) and Client -> Host (`Push`)
 //! in 64 KB chunks with streaming SHA-256 integrity verification and zero RAM spikes.
 
+use crate::clipboard::{self, ClipboardBridgeState};
 use crate::config::AppConfig;
 use crate::platform;
 use crate::protocol::compute_auth_digest;
@@ -195,6 +196,10 @@ enum BridgeRequest {
         hostname: String,
         filename: String,
         size: u64,
+        #[serde(default)]
+        drop_batch_id: Option<u64>,
+        #[serde(default)]
+        drop_batch_total: Option<u32>,
     },
     Pull {
         transfer_id: u64,
@@ -298,11 +303,18 @@ pub async fn handle_host_file_connection(
     src: SocketAddr,
     config: Arc<RwLock<AppConfig>>,
     bridge: Arc<FileBridgeState>,
+    clip_state: Arc<ClipboardBridgeState>,
     log_fn: Arc<dyn Fn(String) + Send + Sync>,
 ) {
-    if let Err(err) =
-        handle_host_file_connection_inner(&mut stream, src, config, bridge, Arc::clone(&log_fn))
-            .await
+    if let Err(err) = handle_host_file_connection_inner(
+        &mut stream,
+        src,
+        config,
+        bridge,
+        clip_state,
+        Arc::clone(&log_fn),
+    )
+    .await
     {
         log_fn(format!("[Error] File Bridge ({src}): {err}"));
     }
@@ -313,6 +325,7 @@ async fn handle_host_file_connection_inner(
     src: SocketAddr,
     config: Arc<RwLock<AppConfig>>,
     bridge: Arc<FileBridgeState>,
+    clip_state: Arc<ClipboardBridgeState>,
     log_fn: Arc<dyn Fn(String) + Send + Sync>,
 ) -> anyhow::Result<()> {
     let req: BridgeRequest = read_json_frame(stream).await?;
@@ -396,7 +409,13 @@ async fn handle_host_file_connection_inner(
     }
 
     match req {
-        BridgeRequest::Push { filename, size, .. } => {
+        BridgeRequest::Push {
+            filename,
+            size,
+            drop_batch_id,
+            drop_batch_total,
+            ..
+        } => {
             write_json_frame(
                 stream,
                 &BridgeReady {
@@ -442,6 +461,26 @@ async fn handle_host_file_connection_inner(
                     )
                     .await;
                     log_fn(format!("FILE BRIDGE // VERIFIED & SAVED: {saved}"));
+
+                    if let (Some(bid), Some(total)) = (drop_batch_id, drop_batch_total) {
+                        if let Some(all_paths) =
+                            clip_state.record_drop_file(bid, total as usize, dest_path)
+                        {
+                            let count = all_paths.len();
+                            let (drop_hash, _) = clipboard::hash_file_drop_paths(&all_paths);
+                            clip_state.remember_hash(drop_hash);
+                            let ok = tokio::task::spawn_blocking(move || {
+                                clipboard::write_os_clipboard_files(&all_paths)
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if ok {
+                                log_fn(format!(
+                                    "Clipboard File-Drop <- {peer_label}: {count} file(s) ready to paste (Ctrl+V)"
+                                ));
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&dest_path);
@@ -520,6 +559,21 @@ pub async fn client_push_file(
     file_path: PathBuf,
     bridge: Arc<FileBridgeState>,
 ) -> anyhow::Result<String> {
+    client_push_file_with_batch(server_ip, port, password, screen_name, file_path, bridge, None)
+        .await
+}
+
+/// Client pushes a local file to the Host over TCP `THFT`, optionally tagging it as part of a
+/// `CF_HDROP` clipboard file-drop batch `(batch_id, batch_total)`.
+pub async fn client_push_file_with_batch(
+    server_ip: String,
+    port: u16,
+    password: Option<String>,
+    screen_name: String,
+    file_path: PathBuf,
+    bridge: Arc<FileBridgeState>,
+    drop_batch: Option<(u64, u32)>,
+) -> anyhow::Result<String> {
     let meta = tokio::fs::metadata(&file_path).await?;
     let size = meta.len();
     let filename = file_path
@@ -557,6 +611,8 @@ pub async fn client_push_file(
                 hostname: local_hostname,
                 filename: filename.clone(),
                 size,
+                drop_batch_id: drop_batch.map(|(id, _)| id),
+                drop_batch_total: drop_batch.map(|(_, tot)| tot),
             },
         )
         .await?;
@@ -823,12 +879,14 @@ mod tests {
 
         let hb_srv = Arc::clone(&host_bridge);
         let cfg_srv = Arc::clone(&shared_cfg);
+        let clip_srv = Arc::new(ClipboardBridgeState::new());
         let srv_task = tokio::spawn(async move {
             let (mut stream, src) = listener.accept().await.unwrap();
             let mut magic = [0u8; 4];
             stream.read_exact(&mut magic).await.unwrap();
             assert_eq!(&magic, TCP_MAGIC_FILE);
-            handle_host_file_connection(stream, src, cfg_srv, hb_srv, Arc::new(|_| {})).await;
+            handle_host_file_connection(stream, src, cfg_srv, hb_srv, clip_srv, Arc::new(|_| {}))
+                .await;
         });
 
         // Create 150 KB test payload spanning multiple 64 KB chunks

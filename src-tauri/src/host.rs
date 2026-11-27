@@ -1,3 +1,7 @@
+use crate::clipboard::{
+    self, ClipboardBridgeState, ClipboardBundle, ClipboardEntry, ClipboardSnapshot,
+    MAX_CLIPBOARD_DROP_FILES, MAX_CLIPBOARD_DROP_TOTAL_BYTES, MIME_TEXT_UTF8, TCP_MAGIC_CLIP,
+};
 use crate::config::{save_config, AppConfig};
 use crate::file_bridge::{self, FileBridgeState, TCP_MAGIC_FILE, TCP_MAGIC_KVM};
 use crate::geometry::{check_host_edge_transition, Edge};
@@ -245,6 +249,7 @@ impl HostEngine {
         &self,
         config: Arc<RwLock<AppConfig>>,
         bridge: Arc<FileBridgeState>,
+        clip_bridge: Arc<ClipboardBridgeState>,
     ) -> anyhow::Result<()> {
         if self.running.load(Ordering::SeqCst) {
             self.log("[Info] Host server is already running.");
@@ -282,8 +287,12 @@ impl HostEngine {
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<CapturedInput>();
         let (panic_tx, mut panic_rx) = mpsc::unbounded_channel::<()>();
         let (lock_tx, mut lock_rx) = mpsc::unbounded_channel::<()>();
-        let (clip_out_tx, mut clip_out_rx) = mpsc::unbounded_channel::<String>();
+        let (clip_snap_tx, mut clip_snap_rx) = mpsc::unbounded_channel::<ClipboardSnapshot>();
+        let (clip_bcast_tx, mut clip_bcast_rx) =
+            mpsc::unbounded_channel::<(Option<SocketAddr>, u64, u32, [u8; 32])>();
         let (tcp_in_tx, mut tcp_in_rx) = mpsc::unbounded_channel::<TcpInboundMsg>();
+
+        let last_clip_seq = Arc::new(AtomicU32::new(platform::get_clipboard_sequence()));
 
         let tcp_peers: Arc<RwLock<HashMap<SocketAddr, mpsc::UnboundedSender<Vec<u8>>>>> =
             Arc::new(RwLock::new(HashMap::new()));
@@ -333,11 +342,14 @@ impl HostEngine {
             })
         };
 
-        // Spawn TCP acceptor (multiplexes THKV KVM streams and THFT File Bridge streams on the SAME port!)
+        // Spawn TCP acceptor (multiplexes THKV KVM, THFT File Bridge, and THCB Rich Clipboard on the SAME port!)
         let tcp_running = Arc::clone(&running);
         let tcp_peers_acc = Arc::clone(&tcp_peers);
         let tcp_cfg = Arc::clone(&config);
         let tcp_bridge = Arc::clone(&bridge);
+        let tcp_clip_bridge = Arc::clone(&clip_bridge);
+        let tcp_clip_seq = Arc::clone(&last_clip_seq);
+        let tcp_clip_bcast = clip_bcast_tx.clone();
         let tcp_log = Arc::clone(&push_log_arc);
         let tcp_accept_handle = tokio::spawn(async move {
             while tcp_running.load(Ordering::SeqCst) {
@@ -349,6 +361,9 @@ impl HostEngine {
                 let in_tx = tcp_in_tx.clone();
                 let cfg_c = Arc::clone(&tcp_cfg);
                 let bridge_c = Arc::clone(&tcp_bridge);
+                let clip_c = Arc::clone(&tcp_clip_bridge);
+                let seq_c = Arc::clone(&tcp_clip_seq);
+                let bcast_c = tcp_clip_bcast.clone();
                 let log_c = Arc::clone(&tcp_log);
 
                 tokio::spawn(async move {
@@ -358,7 +373,21 @@ impl HostEngine {
                     }
                     if &magic == TCP_MAGIC_FILE {
                         file_bridge::handle_host_file_connection(
-                            stream, src, cfg_c, bridge_c, log_c,
+                            stream, src, cfg_c, bridge_c, clip_c, log_c,
+                        )
+                        .await;
+                    } else if &magic == TCP_MAGIC_CLIP {
+                        let on_recv: clipboard::OnHostClipReceived = Arc::new(move |from, stored| {
+                            seq_c.store(platform::get_clipboard_sequence(), Ordering::Relaxed);
+                            let _ = bcast_c.send((
+                                Some(from),
+                                stored.clip_id,
+                                stored.wire_bytes.len() as u32,
+                                stored.sha256,
+                            ));
+                        });
+                        clipboard::handle_host_clip_connection(
+                            stream, src, cfg_c, clip_c, log_c, on_recv,
                         )
                         .await;
                     } else if &magic == TCP_MAGIC_KVM {
@@ -419,9 +448,8 @@ impl HostEngine {
             let mut reliable = ReliableTracker::new();
             let mut edge_dwell_start: Option<(String, Instant)> = None;
             let mut pending_input: Option<CapturedInput> = None;
-
-            let last_clip_seq = Arc::new(AtomicU32::new(platform::get_clipboard_sequence()));
-            let last_clip_text = Arc::new(RwLock::new(String::new()));
+            let mut pending_file_drop: Option<(Vec<PathBuf>, [u8; 32], u64)> = None;
+            let mut clip_poll_ticks: u32 = 0;
 
             async fn send_pkt(
                 udp_socket: &UdpSocket,
@@ -648,20 +676,19 @@ impl HostEngine {
                                 }
                             }
                             PacketPayload::ClipboardText { text } => {
-                                if config.read().host.clipboard_sync {
-                                    let should_apply = {
-                                        let mut guard = last_clip_text.write();
-                                        if *guard != text {
-                                            *guard = text.clone();
-                                            true
-                                        } else {
-                                            false
-                                        }
+                                if config.read().host.clipboard_sync && !text.is_empty() {
+                                    let bundle = ClipboardBundle {
+                                        entries: vec![ClipboardEntry {
+                                            mime: MIME_TEXT_UTF8.into(),
+                                            data: text.into_bytes(),
+                                        }],
                                     };
-                                    if should_apply {
+                                    let hash = bundle.sha256();
+                                    if !clip_bridge.is_known_hash(&hash) {
+                                        clip_bridge.remember_hash(hash);
                                         let seq_ref = Arc::clone(&last_clip_seq);
                                         tokio::task::spawn_blocking(move || {
-                                            if platform::set_clipboard_text_reliable(&text) {
+                                            if clipboard::write_os_clipboard_bundle(&bundle) {
                                                 seq_ref.store(
                                                     platform::get_clipboard_sequence(),
                                                     Ordering::Relaxed,
@@ -912,15 +939,68 @@ impl HostEngine {
                                             .await;
 
                                             if cfg.host.clipboard_sync {
-                                                let tx_cb = clip_out_tx.clone();
+                                                let tx_cb = clip_snap_tx.clone();
                                                 let cur_seq = platform::get_clipboard_sequence();
                                                 if cur_seq == 0 || cur_seq != last_clip_seq.load(Ordering::Relaxed) {
                                                     last_clip_seq.store(cur_seq, Ordering::Relaxed);
                                                     tokio::task::spawn_blocking(move || {
-                                                        if let Some(txt) = platform::get_clipboard_text_reliable() {
-                                                            let _ = tx_cb.send(txt);
+                                                        if let Some(snap) = clipboard::read_os_clipboard() {
+                                                            let _ = tx_cb.send(snap);
                                                         }
                                                     });
+                                                }
+
+                                                // If Host has copied Explorer files (`CF_HDROP`), stream them to this Client now!
+                                                if let Some((paths, drop_hash, total_bytes)) = pending_file_drop.take() {
+                                                    if !clip_bridge.is_known_hash(&drop_hash) {
+                                                        if paths.len() > MAX_CLIPBOARD_DROP_FILES
+                                                            || total_bytes > MAX_CLIPBOARD_DROP_TOTAL_BYTES
+                                                        {
+                                                            clip_bridge.remember_hash(drop_hash);
+                                                            push_log(format!(
+                                                                "Clipboard File-Drop skipped ({} file(s), {} MB > 250 MB limit — use right-click Send File via TCP)",
+                                                                paths.len(),
+                                                                total_bytes / (1024 * 1024)
+                                                            ));
+                                                        } else {
+                                                            clip_bridge.remember_hash(drop_hash);
+                                                            let batch_id = rand::random::<u64>();
+                                                            let mut offer_list = Vec::new();
+                                                            for p in paths {
+                                                                if let Ok(offer) = bridge.register_host_offer(
+                                                                    tr.client_id.clone(),
+                                                                    sname.clone(),
+                                                                    p,
+                                                                ) {
+                                                                    offer_list.push((
+                                                                        offer.transfer_id,
+                                                                        offer.filename,
+                                                                        offer.size,
+                                                                    ));
+                                                                }
+                                                            }
+                                                            if !offer_list.is_empty() {
+                                                                let count = offer_list.len();
+                                                                send_pkt(
+                                                                    &udp_socket,
+                                                                    &tcp_peers,
+                                                                    &mut reliable,
+                                                                    &seq,
+                                                                    addr,
+                                                                    true,
+                                                                    PacketPayload::ClipboardFilesOffer {
+                                                                        batch_id,
+                                                                        files: offer_list,
+                                                                    },
+                                                                    &mut pkt_counter,
+                                                                )
+                                                                .await;
+                                                                push_log(format!(
+                                                                    "Clipboard File-Drop -> {sname}: streaming {count} file(s) via TCP"
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
 
@@ -1087,36 +1167,123 @@ impl HostEngine {
                             }
                         }
                     }
-                    Some(new_clip) = clip_out_rx.recv() => {
-                        let changed = {
-                            let mut guard = last_clip_text.write();
-                            if *guard != new_clip && !new_clip.is_empty() {
-                                *guard = new_clip.clone();
-                                true
-                            } else {
-                                false
+                    Some(snap) = clip_snap_rx.recv() => {
+                        match snap {
+                            ClipboardSnapshot::Bundle { bundle, hash } => {
+                                if !clip_bridge.is_known_hash(&hash) {
+                                    pending_file_drop = None;
+                                    let summary = bundle.summary();
+                                    match bundle.encode_wire() {
+                                        Ok((wire, digest, compressed)) => {
+                                            let stored = clip_bridge.set_host_offer(
+                                                wire,
+                                                digest,
+                                                summary.clone(),
+                                            );
+                                            let comp_tag = if compressed { " [zip]" } else { "" };
+                                            let addrs: Vec<SocketAddr> = sessions
+                                                .read()
+                                                .values()
+                                                .filter(|s| s.authenticated)
+                                                .map(|s| s.addr)
+                                                .collect();
+                                            if !addrs.is_empty() {
+                                                push_log(format!("Clipboard Sync -> Client: {summary}{comp_tag}"));
+                                                for addr in addrs {
+                                                    send_pkt(
+                                                        &udp_socket,
+                                                        &tcp_peers,
+                                                        &mut reliable,
+                                                        &seq,
+                                                        addr,
+                                                        true,
+                                                        PacketPayload::ClipboardOffer {
+                                                            clip_id: stored.clip_id,
+                                                            total_bytes: stored.wire_bytes.len() as u32,
+                                                            sha256: stored.sha256,
+                                                        },
+                                                        &mut pkt_counter,
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            push_log(format!("[Warning] Clipboard encode skipped: {e}"));
+                                        }
+                                    }
+                                }
                             }
-                        };
-                        if changed {
-                            let addrs: Vec<SocketAddr> = sessions
-                                .read()
-                                .values()
-                                .filter(|s| s.authenticated)
-                                .map(|s| s.addr)
-                                .collect();
-                            for addr in addrs {
-                                send_pkt(
-                                    &udp_socket,
-                                    &tcp_peers,
-                                    &mut reliable,
-                                    &seq,
-                                    addr,
-                                    true,
-                                    PacketPayload::ClipboardText { text: new_clip.clone() },
-                                    &mut pkt_counter,
-                                )
-                                .await;
+                            ClipboardSnapshot::FileDrop { paths, hash, total_bytes } => {
+                                if !clip_bridge.is_known_hash(&hash) {
+                                    // If already on a remote screen, stream immediately; otherwise wait until ScreenEnter.
+                                    let active_target = active_remote.read().as_ref().map(|r| {
+                                        let sname = sessions
+                                            .read()
+                                            .get(&r.addr)
+                                            .map(|s| s.screen_name.clone())
+                                            .unwrap_or_else(|| r.client_id.clone());
+                                        (r.addr, r.client_id.clone(), sname)
+                                    });
+                                    if let Some((addr, cid, sname)) = active_target {
+                                        if paths.len() <= MAX_CLIPBOARD_DROP_FILES
+                                            && total_bytes <= MAX_CLIPBOARD_DROP_TOTAL_BYTES
+                                        {
+                                            clip_bridge.remember_hash(hash);
+                                            let batch_id = rand::random::<u64>();
+                                            let mut offer_list = Vec::new();
+                                            for p in paths {
+                                                if let Ok(offer) = bridge.register_host_offer(cid.clone(), sname.clone(), p) {
+                                                    offer_list.push((offer.transfer_id, offer.filename, offer.size));
+                                                }
+                                            }
+                                            if !offer_list.is_empty() {
+                                                send_pkt(
+                                                    &udp_socket,
+                                                    &tcp_peers,
+                                                    &mut reliable,
+                                                    &seq,
+                                                    addr,
+                                                    true,
+                                                    PacketPayload::ClipboardFilesOffer {
+                                                        batch_id,
+                                                        files: offer_list,
+                                                    },
+                                                    &mut pkt_counter,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    } else {
+                                        pending_file_drop = Some((paths, hash, total_bytes));
+                                    }
+                                }
                             }
+                        }
+                    }
+                    Some((skip_src, clip_id, total_bytes, sha256)) = clip_bcast_rx.recv() => {
+                        let addrs: Vec<SocketAddr> = sessions
+                            .read()
+                            .values()
+                            .filter(|s| s.authenticated && Some(s.addr) != skip_src)
+                            .map(|s| s.addr)
+                            .collect();
+                        for addr in addrs {
+                            send_pkt(
+                                &udp_socket,
+                                &tcp_peers,
+                                &mut reliable,
+                                &seq,
+                                addr,
+                                true,
+                                PacketPayload::ClipboardOffer {
+                                    clip_id,
+                                    total_bytes,
+                                    sha256,
+                                },
+                                &mut pkt_counter,
+                            )
+                            .await;
                         }
                     }
                     Some(msg) = tcp_in_rx.recv() => {
@@ -1129,13 +1296,16 @@ impl HostEngine {
                     }
                     _ = clip_interval.tick() => {
                         if config.read().host.clipboard_sync {
+                            clip_poll_ticks = clip_poll_ticks.wrapping_add(1);
                             let cur_seq = platform::get_clipboard_sequence();
-                            if cur_seq != 0 && cur_seq != last_clip_seq.load(Ordering::Relaxed) {
+                            let should_read = (cur_seq != 0 && cur_seq != last_clip_seq.load(Ordering::Relaxed))
+                                || (cur_seq == 0 && clip_poll_ticks % 4 == 0);
+                            if should_read {
                                 last_clip_seq.store(cur_seq, Ordering::Relaxed);
-                                let tx_cb = clip_out_tx.clone();
+                                let tx_cb = clip_snap_tx.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    if let Some(txt) = platform::get_clipboard_text_reliable() {
-                                        let _ = tx_cb.send(txt);
+                                    if let Some(snap) = clipboard::read_os_clipboard() {
+                                        let _ = tx_cb.send(snap);
                                     }
                                 });
                             }

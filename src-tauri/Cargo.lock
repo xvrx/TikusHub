@@ -3927,9 +3927,11 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "flate2",
  "hostname",
  "local-ip-address",
  "parking_lot",
+ "png",
  "rand",
  "serde",
  "serde_json",
