@@ -450,6 +450,7 @@ impl HostEngine {
             let mut pending_input: Option<CapturedInput> = None;
             let mut pending_file_drop: Option<(Vec<PathBuf>, [u8; 32], u64)> = None;
             let mut clip_poll_ticks: u32 = 0;
+            let mut last_uipi_warn: Option<Instant> = None;
 
             async fn send_pkt(
                 udp_socket: &UdpSocket,
@@ -917,10 +918,16 @@ impl HostEngine {
                                             capture.set_remote_active(true);
 
                                             if platform::is_foreground_window_elevated() {
-                                                push_log(
-                                                    "[Warning] Focused Host window is elevated (Admin) — Windows UIPI blocks keyboard capture until TikusHub runs as Administrator."
-                                                        .into(),
-                                                );
+                                                let should_warn = last_uipi_warn
+                                                    .map(|t| t.elapsed() >= Duration::from_secs(8))
+                                                    .unwrap_or(true);
+                                                if should_warn {
+                                                    last_uipi_warn = Some(Instant::now());
+                                                    push_log(
+                                                        "[Warning] Elevated (Admin) window focused on Host — Windows UIPI blocks mouse/keyboard hooks. Click 'Run as Admin' or focus a non-Admin window."
+                                                            .into(),
+                                                    );
+                                                }
                                             }
 
                                             send_pkt(

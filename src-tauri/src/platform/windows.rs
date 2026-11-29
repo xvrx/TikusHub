@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
-    LRESULT, WPARAM,
+    LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -42,15 +42,15 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, PostMessageW,
-    PostThreadMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow, SetWindowsHookExW,
-    ShowWindow, TranslateMessage, UnhookWindowsHookEx, GA_ROOTOWNER, HHOOK, HWND_MESSAGE,
-    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSLLHOOKSTRUCT, MSG,
-    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
+    PostMessageW, PostThreadMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, GA_ROOTOWNER, HHOOK,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSLLHOOKSTRUCT,
+    MSG, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -348,6 +348,28 @@ pub fn is_running_as_admin() -> bool {
         );
         CloseHandle(token);
         ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+/// Launches a fresh elevated (Administrator) instance of the current executable via UAC (`runas`).
+pub fn relaunch_as_admin() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_w = to_wide(&exe.display().to_string());
+    let verb = to_wide("runas");
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            exe_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) > 32 {
+        Ok(())
+    } else {
+        Err("Administrator elevation was cancelled or denied by UAC.".into())
     }
 }
 
@@ -758,6 +780,22 @@ unsafe extern "system" fn raw_input_wnd_proc(
                 }
             } else {
                 state.has_last_abs.store(false, Ordering::Relaxed);
+                // Dual-source edge detection: WM_INPUT (RIDEV_INPUTSINK) + GetCursorPos is NOT
+                // blocked by Windows UIPI or console/ConPTY quirks when WH_MOUSE_LL is skipped.
+                let mut pt = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut pt) != 0 {
+                    let min_x = state.vx.load(Ordering::Relaxed);
+                    let min_y = state.vy.load(Ordering::Relaxed);
+                    let max_x = min_x + state.vw.load(Ordering::Relaxed) - 1;
+                    let max_y = min_y + state.vh.load(Ordering::Relaxed) - 1;
+                    if pt.x <= min_x + 1
+                        || pt.x >= max_x - 1
+                        || pt.y <= min_y + 1
+                        || pt.y >= max_y - 1
+                    {
+                        (state.on_input)(CapturedInput::EdgeProbe { x: pt.x, y: pt.y });
+                    }
+                }
             }
         }
         // Per MSDN WM_INPUT contract, ALWAYS invoke DefWindowProcW so Windows cleans up

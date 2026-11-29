@@ -665,21 +665,30 @@ input[type="number"] {
 }
 
 .admin-badge {
+  font-family: var(--font-mono);
   font-size: 9px;
-  padding: 2px 5px;
+  padding: 2px 6px;
   border: 1px solid var(--border-dim);
   white-space: nowrap;
+  background: transparent;
 }
 
 .admin-badge.warn {
   color: var(--accent-amber);
   border-color: var(--accent-amber);
   background: rgba(245, 158, 11, 0.1);
+  cursor: pointer;
+}
+
+.admin-badge.warn:hover {
+  background: rgba(245, 158, 11, 0.24);
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.35);
 }
 
 .admin-badge.ok {
   color: var(--border-active);
   border-color: var(--border-active);
+  cursor: default;
 }
 
 .status-text {

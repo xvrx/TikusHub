@@ -357,6 +357,17 @@ pub fn is_running_as_admin() -> bool {
     }
 }
 
+pub fn relaunch_as_admin() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::relaunch_as_admin()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Administrator relaunch is Windows-only.".into())
+    }
+}
+
 pub fn register_firewall_rule(port: u16) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {

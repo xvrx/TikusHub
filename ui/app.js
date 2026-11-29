@@ -211,9 +211,11 @@ function updateAdminBadge() {
   if (runningAsAdmin) {
     el.textContent = t("adminOk");
     el.className = "admin-badge ok";
+    el.disabled = true;
   } else {
     el.textContent = t("adminReq");
     el.className = "admin-badge warn";
+    el.disabled = false;
   }
 }
 
@@ -631,6 +633,14 @@ function bindEvents() {
 
   $("btn-reg-fw").onclick = () => handleRegisterFirewall($("btn-reg-fw"));
   $("btn-settings-fw-reg").onclick = () => handleRegisterFirewall($("btn-settings-fw-reg"));
+  $("admin-notice").onclick = async () => {
+    if (runningAsAdmin) return;
+    try {
+      await invoke("restart_as_admin");
+    } catch (err) {
+      await pollStatus();
+    }
+  };
 
   $("btn-copy-ip").onclick = () => {
     const port = appConfig.host.port || 24800;

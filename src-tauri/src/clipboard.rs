@@ -295,6 +295,7 @@ pub struct StoredClipboardPayload {
     pub clip_id: u64,
     pub wire_bytes: Vec<u8>,
     pub sha256: [u8; 32],
+    #[allow(dead_code)]
     pub summary: String,
 }
 

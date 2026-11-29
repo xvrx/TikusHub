@@ -69,6 +69,26 @@ fn is_admin() -> bool {
 }
 
 #[tauri::command]
+async fn restart_as_admin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if platform::is_running_as_admin() {
+        return Ok(());
+    }
+    state.host.stop().await;
+    state.client.disconnect().await;
+    match platform::relaunch_as_admin() {
+        Ok(()) => {
+            app.exit(0);
+            Ok(())
+        }
+        Err(err) => {
+            state.host.log(format!("[Error] Elevation: {err}"));
+            state.client.log(format!("[Error] Elevation: {err}"));
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
 fn log_activity(state: State<'_, AppState>, scope: String, message: String) {
     if scope.eq_ignore_ascii_case("client") {
         state.client.log(message);
@@ -596,6 +616,7 @@ fn main() {
             get_config_path,
             get_local_ips,
             is_admin,
+            restart_as_admin,
             log_activity,
             register_firewall_rule,
             get_service_status,
