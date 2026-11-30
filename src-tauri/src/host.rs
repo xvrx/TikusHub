@@ -520,7 +520,19 @@ impl HostEngine {
                                     }
 
                                     let mut nonce = [0u8; 32];
-                                    rand::thread_rng().fill_bytes(&mut nonce);
+                                    let reused_nonce = sessions
+                                        .read()
+                                        .get(&src)
+                                        .filter(|s| {
+                                            !s.authenticated
+                                                && s.last_seen.elapsed() < Duration::from_millis(1500)
+                                        })
+                                        .map(|s| s.pending_nonce);
+                                    if let Some(prev_nonce) = reused_nonce {
+                                        nonce = prev_nonce;
+                                    } else {
+                                        rand::thread_rng().fill_bytes(&mut nonce);
+                                    }
                                     let pw_req = cfg
                                         .host
                                         .password
@@ -563,6 +575,40 @@ impl HostEngine {
                                         )
                                         .await;
                                     } else {
+                                        // Clean up any prior session for this same whitelisted client
+                                        // (e.g. pre-login standby agent handing off to user GUI).
+                                        let replaced_addrs: Vec<SocketAddr> = {
+                                            let mut map = sessions.write();
+                                            let stale: Vec<SocketAddr> = map
+                                                .iter()
+                                                .filter(|(&a, s)| a != src && s.client_id == wl.id)
+                                                .map(|(&a, _)| a)
+                                                .collect();
+                                            for a in &stale {
+                                                map.remove(a);
+                                            }
+                                            stale
+                                        };
+                                        for old_addr in &replaced_addrs {
+                                            reliable.clear_peer(*old_addr);
+                                            tcp_peers.write().remove(old_addr);
+                                        }
+                                        let handoff_norm = {
+                                            let mut rem = active_remote.write();
+                                            if let Some(r) = rem.as_mut() {
+                                                if r.client_id == wl.id && r.addr != src {
+                                                    r.addr = src;
+                                                    let nx = (r.vx / (r.width.max(1) as f64)).clamp(0.0, 1.0) as f32;
+                                                    let ny = (r.vy / (r.height.max(1) as f64)).clamp(0.0, 1.0) as f32;
+                                                    Some((nx, ny))
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        };
+
                                         send_pkt(
                                             &udp_socket,
                                             &tcp_peers,
@@ -578,6 +624,25 @@ impl HostEngine {
                                             &mut pkt_counter,
                                         )
                                         .await;
+                                        if let Some((nx, ny)) = handoff_norm {
+                                            send_pkt(
+                                                &udp_socket,
+                                                &tcp_peers,
+                                                &mut reliable,
+                                                &seq,
+                                                src,
+                                                true,
+                                                PacketPayload::ScreenEnter {
+                                                    norm_x: nx,
+                                                    norm_y: ny,
+                                                },
+                                                &mut pkt_counter,
+                                            )
+                                            .await;
+                                            push_log(format!(
+                                                "HANDOFF // '{screen_name}' ACTIVE SESSION TRANSFERRED TO {src}"
+                                            ));
+                                        }
                                         push_log(format!(
                                             "{proto_tag} // {src} // CLIENT '{screen_name}' ({width}x{height}) CONNECTED"
                                         ));
@@ -608,12 +673,17 @@ impl HostEngine {
                             PacketPayload::AuthResponse { digest } => {
                                 let pw = config.read().host.password.clone().unwrap_or_default();
                                 let mut reply_payload = None;
+                                let mut authed_client: Option<(String, String)> = None;
                                 if let Some(sess) = sessions.write().get_mut(&src) {
                                     let expected = compute_auth_digest(&sess.pending_nonce, &pw);
                                     if digest == expected {
                                         sess.authenticated = true;
                                         sess.last_seen = Instant::now();
                                         let proto_tag = if sess.is_tcp { "TCP" } else { "UDP" };
+                                        authed_client = Some((
+                                            sess.client_id.clone(),
+                                            sess.screen_name.clone(),
+                                        ));
                                         reply_payload = Some(PacketPayload::HelloAck {
                                             accepted: true,
                                             reason: format!("Authenticated ({proto_tag})"),
@@ -631,8 +701,55 @@ impl HostEngine {
                                         });
                                     }
                                 }
+                                let mut handoff_info: Option<(String, f32, f32)> = None;
+                                if let Some((cid, sname)) = authed_client {
+                                    let replaced_addrs: Vec<SocketAddr> = {
+                                        let mut map = sessions.write();
+                                        let stale: Vec<SocketAddr> = map
+                                            .iter()
+                                            .filter(|(&a, s)| a != src && s.client_id == cid)
+                                            .map(|(&a, _)| a)
+                                            .collect();
+                                        for a in &stale {
+                                            map.remove(a);
+                                        }
+                                        stale
+                                    };
+                                    for old_addr in &replaced_addrs {
+                                        reliable.clear_peer(*old_addr);
+                                        tcp_peers.write().remove(old_addr);
+                                    }
+                                    let mut rem = active_remote.write();
+                                    if let Some(r) = rem.as_mut() {
+                                        if r.client_id == cid && r.addr != src {
+                                            r.addr = src;
+                                            let nx = (r.vx / (r.width.max(1) as f64)).clamp(0.0, 1.0) as f32;
+                                            let ny = (r.vy / (r.height.max(1) as f64)).clamp(0.0, 1.0) as f32;
+                                            handoff_info = Some((sname, nx, ny));
+                                        }
+                                    }
+                                }
                                 if let Some(p) = reply_payload {
                                     send_pkt(&udp_socket, &tcp_peers, &mut reliable, &seq, src, true, p, &mut pkt_counter).await;
+                                }
+                                if let Some((sname, nx, ny)) = handoff_info {
+                                    send_pkt(
+                                        &udp_socket,
+                                        &tcp_peers,
+                                        &mut reliable,
+                                        &seq,
+                                        src,
+                                        true,
+                                        PacketPayload::ScreenEnter {
+                                            norm_x: nx,
+                                            norm_y: ny,
+                                        },
+                                        &mut pkt_counter,
+                                    )
+                                    .await;
+                                    push_log(format!(
+                                        "HANDOFF // '{sname}' ACTIVE SESSION TRANSFERRED TO {src}"
+                                    ));
                                 }
                             }
                             PacketPayload::ScreenResolution { width, height } => {

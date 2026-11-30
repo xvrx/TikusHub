@@ -251,6 +251,7 @@ function populateInputs() {
   $("client-reconnect").checked = appConfig.client.auto_reconnect !== false;
   $("client-keep-awake").checked = appConfig.client.keep_awake !== false;
   $("client-auto-accept").checked = appConfig.client.auto_accept_files !== false;
+  $("client-retry-sec").value = appConfig.client.retry_interval_secs ?? 3;
   updateTransportButtons();
 }
 
@@ -279,6 +280,8 @@ async function saveConfig() {
   appConfig.client.auto_reconnect = $("client-reconnect").checked;
   appConfig.client.keep_awake = $("client-keep-awake").checked;
   appConfig.client.auto_accept_files = $("client-auto-accept").checked;
+  const retryVal = parseInt($("client-retry-sec").value, 10);
+  appConfig.client.retry_interval_secs = Math.max(1, Math.min(300, isNaN(retryVal) ? 3 : retryVal));
 
   updateLanBar();
   updateSegmentedMeters();
@@ -610,6 +613,7 @@ function bindEvents() {
     "client-reconnect",
     "client-keep-awake",
     "client-auto-accept",
+    "client-retry-sec",
   ].forEach((id) => {
     $(id).addEventListener("change", saveConfig);
   });

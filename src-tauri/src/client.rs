@@ -140,6 +140,13 @@ impl ClientEngine {
             return Ok(());
         }
 
+        let is_headless_agent = crate::win_service::is_input_agent_process();
+        if !is_headless_agent && crate::win_service::notify_gui_takeover() {
+            // Give the pre-login standby client inside `--input-agent` a brief moment to send
+            // `Disconnect` and close its socket cleanly before the GUI takes over.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
         let server_ip = cfg.server_ip.trim().to_string();
         if server_ip.is_empty() {
             let msg = "Host IP or hostname is empty. Enter a valid Host address first.";
@@ -212,8 +219,9 @@ impl ClientEngine {
             )
         };
 
-        // Decide initial transport: TCP if explicitly requested, else UDP (Auto falls back to TCP after 2.5s!)
+        // Decide initial transport: TCP if explicitly requested, else UDP (Auto falls back to TCP after 2 attempts)
         let start_tcp = cfg.transport == TransportMode::Tcp;
+        let retry_secs = cfg.retry_interval_secs.clamp(1, 300) as u64;
 
         tokio::spawn(async move {
             let mut use_tcp = start_tcp;
@@ -236,8 +244,13 @@ impl ClientEngine {
 
                     if $as_tcp {
                         *active_transport.write() = "TCP".into();
-                        match TcpStream::connect(&target).await {
-                            Ok(mut stream) => {
+                        let conn_res = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            TcpStream::connect(&target),
+                        )
+                        .await;
+                        match conn_res {
+                            Ok(Ok(mut stream)) => {
                                 let _ = stream.set_nodelay(true);
                                 if let Ok(pa) = stream.peer_addr() {
                                     peer_addr = pa;
@@ -287,9 +300,13 @@ impl ClientEngine {
                                     push_log(format!("TCP HANDSHAKE // SENT HELLO TO {target}"));
                                 }
                             }
-                            Err(e) => {
-                                push_log(format!("[Error] TCP connection to {target} failed: {e}"));
-                                *status_message.write() = format!("TCP error: {e}");
+                            Ok(Err(e)) => {
+                                push_log(format!("[Error] TCP connection to {target} failed: {e} (retrying in {retry_secs}s)"));
+                                *status_message.write() = format!("Retrying in {retry_secs}s...");
+                            }
+                            Err(_) => {
+                                push_log(format!("[Warning] TCP connect to {target} timed out (retrying in {retry_secs}s)"));
+                                *status_message.write() = format!("Retrying in {retry_secs}s...");
                             }
                         }
                     } else {
@@ -325,7 +342,12 @@ impl ClientEngine {
             open_transport!(use_tcp);
 
             let mut buf = vec![0u8; 64 * 1024];
-            let mut retry_hello = tokio::time::interval(Duration::from_millis(2500));
+            let retry_dur = Duration::from_secs(retry_secs);
+            // Delay first retry tick by `retry_dur` so we never fire a duplicate Hello at t=0ms
+            // (which previously could overwrite the Host's auth nonce mid-handshake).
+            let mut retry_hello =
+                tokio::time::interval_at(tokio::time::Instant::now() + retry_dur, retry_dur);
+            retry_hello.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut retransmit_interval = tokio::time::interval(Duration::from_millis(35));
             let mut clip_interval = tokio::time::interval(Duration::from_millis(250));
             let mut pps_interval = tokio::time::interval(Duration::from_secs(1));
@@ -411,9 +433,21 @@ impl ClientEngine {
                                     push_log(format!("CONNECTED // {reason}"));
                                 } else {
                                     connected.store(false, Ordering::SeqCst);
-                                    *status_message.write() = format!("REJECTED // {reason}");
-                                    push_log(format!("REJECTED BY HOST // {reason}"));
-                                    should_break = true;
+                                    if cfg.auto_reconnect {
+                                        connecting.store(true, Ordering::SeqCst);
+                                        if let Some(h) = tcp_reader_handle.take() { h.abort(); }
+                                        if let Some(h) = tcp_writer_handle.take() { h.abort(); }
+                                        tcp_out_tx = None;
+                                        *status_message.write() =
+                                            format!("Rejected ({reason}) — retrying in {retry_secs}s");
+                                        push_log(format!(
+                                            "[Warning] Rejected by Host ({reason}) — retrying in {retry_secs}s"
+                                        ));
+                                    } else {
+                                        *status_message.write() = format!("REJECTED // {reason}");
+                                        push_log(format!("REJECTED BY HOST // {reason}"));
+                                        should_break = true;
+                                    }
                                 }
                             }
                             PacketPayload::Ping { timestamp_ms } => {
@@ -423,7 +457,9 @@ impl ClientEngine {
                                 send_out!(false, PacketPayload::Pong { timestamp_ms });
                             }
                             PacketPayload::ScreenEnter { norm_x, norm_y } => {
-                                platform::release_focus_sink();
+                                if !is_headless_agent {
+                                    platform::release_focus_sink();
+                                }
                                 active_here.store(true, Ordering::SeqCst);
                                 platform::wake_display_and_cursor(norm_x, norm_y);
                                 push_log("CONTROL ENTERED THIS SCREEN".into());
@@ -431,7 +467,9 @@ impl ClientEngine {
                             PacketPayload::ScreenLeave => {
                                 active_here.store(false, Ordering::SeqCst);
                                 release_all_held(&mut held_keys, &mut held_buttons);
-                                platform::defocus_own_window_if_foreground();
+                                if !is_headless_agent {
+                                    platform::defocus_own_window_if_foreground();
+                                }
                                 platform::inject_hide_cursor_corner();
 
                                 if cfg.clipboard_sync {
@@ -908,6 +946,8 @@ impl ClientEngine {
                             }
                             if use_tcp && tcp_out_tx.is_none() {
                                 open_transport!(true);
+                            } else if !use_tcp && udp_socket.is_none() {
+                                open_transport!(false);
                             } else {
                                 let h = make_hello(seq.fetch_add(1, Ordering::Relaxed));
                                 if let Some(ref tx) = tcp_out_tx {

@@ -36,6 +36,10 @@ pub enum AgentCommand {
     KeyEvent { key: CanonicalKey, pressed: bool },
     HideCursorCorner,
     Ping,
+    /// Sent by the user-session GUI on startup/connect to take over from the pre-login standby client.
+    GuiTakeover,
+    /// Sent by the user-session GUI on explicit exit so standby stays off on the desktop until Winlogon.
+    GuiStopped,
 }
 
 impl AgentCommand {
@@ -75,6 +79,12 @@ impl AgentCommand {
             }
             AgentCommand::Ping => {
                 buf[0] = 7;
+            }
+            AgentCommand::GuiTakeover => {
+                buf[0] = 8;
+            }
+            AgentCommand::GuiStopped => {
+                buf[0] = 9;
             }
         }
         buf
@@ -119,6 +129,8 @@ impl AgentCommand {
             }
             6 => Some(AgentCommand::HideCursorCorner),
             7 => Some(AgentCommand::Ping),
+            8 => Some(AgentCommand::GuiTakeover),
+            9 => Some(AgentCommand::GuiStopped),
             _ => None,
         }
     }
@@ -127,6 +139,10 @@ impl AgentCommand {
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::{AgentCommand, ServiceStatusInfo, AGENT_FRAME_LEN};
+    use crate::client::ClientEngine;
+    use crate::clipboard::ClipboardBridgeState;
+    use crate::config::{load_config, AppMode};
+    use crate::file_bridge::FileBridgeState;
     use crate::keycodes::CanonicalKey;
     use parking_lot::Mutex;
     use std::ffi::c_void;
@@ -134,7 +150,7 @@ mod win_impl {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
@@ -194,10 +210,18 @@ mod win_impl {
     const PIPE_NAME: &str = r"\\.\pipe\TikusHubInputAgent";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const WTS_CONSOLE_CONNECT: u32 = 0x1;
+    const WTS_SESSION_LOGOFF: u32 = 0x6;
 
     static SERVICE_STATUS_HANDLE_VAL: AtomicUsize = AtomicUsize::new(0);
     static SERVICE_STOP_FLAG: AtomicBool = AtomicBool::new(false);
-    static SERVICE_SESSION_CHANGED: AtomicBool = AtomicBool::new(false);
+    static SERVICE_RESPAWN_NEEDED: AtomicBool = AtomicBool::new(false);
+    static IS_INPUT_AGENT: AtomicBool = AtomicBool::new(false);
+    static LOCAL_INJECTOR_TX: Mutex<Option<mpsc::Sender<AgentCommand>>> = Mutex::new(None);
+
+    pub fn is_input_agent_process() -> bool {
+        IS_INPUT_AGENT.load(Ordering::Relaxed)
+    }
 
     struct PipeClientState {
         handle: usize,
@@ -266,6 +290,11 @@ mod win_impl {
     /// Returns `true` if delivered to the agent; `false` if the service is unavailable (caller should
     /// fall back to direct local `SendInput`).
     pub fn try_send_agent_command(cmd: AgentCommand) -> bool {
+        // Fast-path when running inside `--input-agent` itself (pre-login standby client):
+        // deliver directly to our in-process Winlogon injector thread without touching the pipe!
+        if let Some(ref tx) = *LOCAL_INJECTOR_TX.lock() {
+            return tx.send(cmd).is_ok();
+        }
         let frame = cmd.encode();
         let Some(h) = try_connect_pipe(false) else {
             return false;
@@ -286,6 +315,55 @@ mod win_impl {
             reset_pipe_handle();
             false
         }
+    }
+
+    /// Notifies `--input-agent` that the user-session GUI is active so it immediately hands off
+    /// and disconnects any pre-login standby client connection.
+    pub fn notify_gui_takeover() -> bool {
+        if is_input_agent_process() {
+            return false;
+        }
+        let frame = AgentCommand::GuiTakeover.encode();
+        let Some(h) = try_connect_pipe(true) else {
+            return false;
+        };
+        let mut written: u32 = 0;
+        let ok = unsafe {
+            WriteFile(
+                h,
+                frame.as_ptr(),
+                AGENT_FRAME_LEN as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && written == AGENT_FRAME_LEN as u32 {
+            true
+        } else {
+            reset_pipe_handle();
+            false
+        }
+    }
+
+    /// Notifies `--input-agent` that the user explicitly closed/quit the GUI, and closes the pipe.
+    pub fn notify_gui_stopped() {
+        if is_input_agent_process() {
+            return;
+        }
+        if let Some(h) = try_connect_pipe(false) {
+            let frame = AgentCommand::GuiStopped.encode();
+            let mut written: u32 = 0;
+            unsafe {
+                WriteFile(
+                    h,
+                    frame.as_ptr(),
+                    AGENT_FRAME_LEN as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        reset_pipe_handle();
     }
 
     pub fn probe_agent_connected() -> bool {
@@ -359,7 +437,7 @@ mod win_impl {
             "sc create {SERVICE_NAME} binPath= \"{bin_arg}\" start= auto DisplayName= \"{SERVICE_DISPLAY_NAME}\""
         );
         let sc_desc = format!(
-            "sc description {SERVICE_NAME} \"Allows TikusHub Client to control cursor and keyboard on the Windows Lock Screen (Winlogon) and UAC prompts.\""
+            "sc description {SERVICE_NAME} \"Allows TikusHub Client to auto-connect before Windows login (cold boot) and control cursor/keyboard on the Windows Lock Screen (Winlogon) and UAC prompts.\""
         );
         let sc_start = format!("sc start {SERVICE_NAME}");
 
@@ -498,7 +576,7 @@ mod win_impl {
 
     unsafe extern "system" fn service_ctrl_handler(
         control: u32,
-        _event_type: u32,
+        event_type: u32,
         _event_data: *mut c_void,
         _context: *mut c_void,
     ) -> u32 {
@@ -509,7 +587,12 @@ mod win_impl {
                 NO_ERROR
             }
             SERVICE_CONTROL_SESSIONCHANGE => {
-                SERVICE_SESSION_CHANGED.store(true, Ordering::SeqCst);
+                // Only respawn `--input-agent` on console attach or user logoff; keep the existing
+                // agent alive across LOCK / UNLOCK / LOGON in the same session so neither the
+                // GUI pipe nor the pre-login standby handoff drops mid-transition.
+                if event_type == WTS_CONSOLE_CONNECT || event_type == WTS_SESSION_LOGOFF {
+                    SERVICE_RESPAWN_NEEDED.store(true, Ordering::SeqCst);
+                }
                 NO_ERROR
             }
             SERVICE_CONTROL_INTERROGATE => NO_ERROR,
@@ -634,14 +717,14 @@ mod win_impl {
 
         while !SERVICE_STOP_FLAG.load(Ordering::SeqCst) {
             let active_sid = WTSGetActiveConsoleSessionId();
-            let session_changed = SERVICE_SESSION_CHANGED.swap(false, Ordering::SeqCst);
+            let respawn_needed = SERVICE_RESPAWN_NEEDED.swap(false, Ordering::SeqCst);
 
             if active_sid == 0xFFFF_FFFF {
                 terminate_and_close(&mut agent_proc);
                 agent_session = 0xFFFF_FFFF;
             } else {
                 let alive = agent_proc.map(is_process_alive).unwrap_or(false);
-                if !alive || session_changed || active_sid != agent_session {
+                if !alive || respawn_needed || active_sid != agent_session {
                     terminate_and_close(&mut agent_proc);
                     agent_proc = spawn_input_agent_in_session(active_sid);
                     agent_session = if agent_proc.is_some() {
@@ -918,7 +1001,7 @@ mod win_impl {
                     SetCursorPos(max_x, max_y);
                 }
             },
-            AgentCommand::Ping => {}
+            AgentCommand::Ping | AgentCommand::GuiTakeover | AgentCommand::GuiStopped => {}
         }
     }
 
@@ -953,7 +1036,134 @@ mod win_impl {
         exec_send_input(attacher, &input);
     }
 
+    /// Checks whether the currently active input desktop in this console session is `Winlogon`
+    /// (cold-boot login screen, lock screen, or UAC secure desktop) without altering thread desktop.
+    fn is_current_desktop_winlogon() -> bool {
+        let desk = unsafe { OpenInputDesktop(0, 0, MAXIMUM_ALLOWED) };
+        if desk.is_null() {
+            return false;
+        }
+        let name_u16 = DesktopAttacher::desktop_name(desk);
+        unsafe {
+            CloseDesktop(desk);
+        }
+        let name = String::from_utf16_lossy(&name_u16);
+        name.eq_ignore_ascii_case("Winlogon")
+    }
+
+    struct StandbyControl {
+        gui_connected: AtomicBool,
+        gui_explicit_quit: AtomicBool,
+        notify: tokio::sync::Notify,
+    }
+
+    impl StandbyControl {
+        fn new() -> Self {
+            Self {
+                gui_connected: AtomicBool::new(false),
+                gui_explicit_quit: AtomicBool::new(false),
+                notify: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    /// Runs a headless pre-login Client inside `--input-agent` on cold boot / Winlogon so the
+    /// Host can control the Client login screen before any user logs in. Yields cleanly the instant
+    /// the user-session GUI starts and sends `GuiTakeover` over the Named Pipe.
+    fn spawn_prelogin_standby_supervisor(ctrl: Arc<StandbyControl>) {
+        let _ = std::thread::Builder::new()
+            .name("prelogin-standby".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    // Brief initial grace window so an already-running GUI (e.g., right after
+                    // "Install Service") can connect and send `GuiTakeover` first.
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        ctrl.notify.notified(),
+                    )
+                    .await;
+
+                    let standby_client = Arc::new(ClientEngine::new());
+                    let file_bridge = Arc::new(FileBridgeState::new());
+                    let clip_bridge = Arc::new(ClipboardBridgeState::new());
+                    let mut standby_running = false;
+                    let mut standby_was_active = false;
+
+                    loop {
+                        let gui_active = ctrl.gui_connected.load(Ordering::SeqCst);
+                        let is_winlogon = is_current_desktop_winlogon();
+                        if is_winlogon {
+                            // Machine is back on Winlogon (cold boot, logoff, or lock screen).
+                            ctrl.gui_explicit_quit.store(false, Ordering::SeqCst);
+                        }
+                        let explicit_quit = ctrl.gui_explicit_quit.load(Ordering::SeqCst);
+
+                        if gui_active || explicit_quit {
+                            if standby_running {
+                                standby_client.disconnect().await;
+                                standby_running = false;
+                            }
+                            standby_was_active = false;
+                        } else {
+                            let cfg = load_config();
+                            let valid_client_cfg = cfg.mode == AppMode::Client
+                                && !cfg.client.server_ip.trim().is_empty()
+                                && cfg.client.port > 0;
+                            // Activate on cold-boot/Winlogon login screen, stay connected across
+                            // the Winlogon -> Default login transition until the GUI takes over,
+                            // or if Startup Tray is enabled and no GUI is attached yet.
+                            let should_run = valid_client_cfg
+                                && (is_winlogon || standby_was_active || cfg.auto_start_in_tray);
+
+                            if should_run && !standby_running {
+                                let mut ccfg = cfg.client.clone();
+                                ccfg.auto_reconnect = true;
+                                ccfg.clipboard_sync = false;
+                                ccfg.auto_accept_files = false;
+                                if standby_client
+                                    .connect(
+                                        ccfg,
+                                        Arc::clone(&file_bridge),
+                                        Arc::clone(&clip_bridge),
+                                    )
+                                    .await
+                                    .is_ok()
+                                {
+                                    standby_running = true;
+                                    standby_was_active = true;
+                                }
+                            } else if !should_run && standby_running {
+                                standby_client.disconnect().await;
+                                standby_running = false;
+                                standby_was_active = false;
+                            } else if standby_running {
+                                // Guard against standby client exiting on its own.
+                                let st = standby_client.status();
+                                if !st.connected && !st.connecting {
+                                    standby_running = false;
+                                }
+                            }
+                        }
+
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            ctrl.notify.notified(),
+                        )
+                        .await;
+                    }
+                });
+            });
+    }
+
     pub fn run_input_agent(parent_pid: Option<u32>) {
+        IS_INPUT_AGENT.store(true, Ordering::SeqCst);
+
         // Watchdog: exit cleanly if parent `--service` exits unexpectedly.
         if let Some(ppid) = parent_pid {
             let _ = std::thread::Builder::new()
@@ -971,6 +1181,7 @@ mod win_impl {
         // Dedicated desktop-switching injector thread (MUST own zero windows or hooks so
         // `SetThreadDesktop` always succeeds across Default <-> Winlogon transitions).
         let (tx, rx) = mpsc::channel::<AgentCommand>();
+        *LOCAL_INJECTOR_TX.lock() = Some(tx.clone());
         let _ = std::thread::Builder::new()
             .name("winlogon-injector".into())
             .spawn(move || {
@@ -983,6 +1194,10 @@ mod win_impl {
                     exec_agent_command(&mut attacher, cmd);
                 }
             });
+
+        // Start headless pre-login standby client supervisor (cold-boot Winlogon auto-connect).
+        let standby_ctrl = Arc::new(StandbyControl::new());
+        spawn_prelogin_standby_supervisor(Arc::clone(&standby_ctrl));
 
         // Create local-only Named Pipe allowing Authenticated Users (Client GUI) + SYSTEM.
         let sddl = to_wide("D:(A;;GRGW;;;AU)(A;;GA;;;SY)");
@@ -1056,11 +1271,32 @@ mod win_impl {
                         break;
                     }
                     if let Some(cmd) = AgentCommand::decode(&frame) {
-                        if tx.send(cmd).is_err() {
-                            break;
+                        match cmd {
+                            AgentCommand::GuiTakeover => {
+                                standby_ctrl.gui_explicit_quit.store(false, Ordering::SeqCst);
+                                standby_ctrl.gui_connected.store(true, Ordering::SeqCst);
+                                standby_ctrl.notify.notify_one();
+                            }
+                            AgentCommand::GuiStopped => {
+                                standby_ctrl.gui_explicit_quit.store(true, Ordering::SeqCst);
+                                standby_ctrl.gui_connected.store(false, Ordering::SeqCst);
+                                standby_ctrl.notify.notify_one();
+                            }
+                            AgentCommand::Ping => {}
+                            other => {
+                                // Any active input command from GUI also confirms GUI owns the link.
+                                if !standby_ctrl.gui_connected.swap(true, Ordering::SeqCst) {
+                                    standby_ctrl.notify.notify_one();
+                                }
+                                if tx.send(other).is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
+                standby_ctrl.gui_connected.store(false, Ordering::SeqCst);
+                standby_ctrl.notify.notify_one();
                 unsafe {
                     DisconnectNamedPipe(pipe);
                 }
@@ -1073,9 +1309,23 @@ mod win_impl {
 
 #[cfg(target_os = "windows")]
 pub use win_impl::{
-    install_service, query_service_status, run_input_agent, run_windows_service,
-    try_send_agent_command, uninstall_service,
+    install_service, is_input_agent_process, notify_gui_stopped, notify_gui_takeover,
+    query_service_status, run_input_agent, run_windows_service, try_send_agent_command,
+    uninstall_service,
 };
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_input_agent_process() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn notify_gui_takeover() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn notify_gui_stopped() {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn try_send_agent_command(_cmd: AgentCommand) -> bool {
@@ -1135,6 +1385,8 @@ mod tests {
             },
             AgentCommand::HideCursorCorner,
             AgentCommand::Ping,
+            AgentCommand::GuiTakeover,
+            AgentCommand::GuiStopped,
         ];
         for c in cases {
             let encoded = c.encode();

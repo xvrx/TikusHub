@@ -145,6 +145,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_retry_interval_secs() -> u32 {
+    3
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhitelistedClient {
     pub id: String,
@@ -255,6 +259,9 @@ pub struct ClientConfig {
     /// Automatically accept incoming files from Host into Downloads\tikusHub.
     #[serde(default = "default_true")]
     pub auto_accept_files: bool,
+    /// Seconds between automatic connection retry attempts when disconnected/rejected.
+    #[serde(default = "default_retry_interval_secs")]
+    pub retry_interval_secs: u32,
 }
 
 impl Default for ClientConfig {
@@ -273,6 +280,7 @@ impl Default for ClientConfig {
             keep_awake: true,
             transport: TransportMode::Udp,
             auto_accept_files: true,
+            retry_interval_secs: default_retry_interval_secs(),
         }
     }
 }

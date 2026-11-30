@@ -77,6 +77,7 @@ async fn restart_as_admin(app: AppHandle, state: State<'_, AppState>) -> Result<
     state.client.disconnect().await;
     match platform::relaunch_as_admin() {
         Ok(()) => {
+            win_service::notify_gui_stopped();
             app.exit(0);
             Ok(())
         }
@@ -427,6 +428,7 @@ fn win_hide_to_tray(app: AppHandle) {
 async fn win_close(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.host.stop().await;
     state.client.disconnect().await;
+    win_service::notify_gui_stopped();
     app.exit(0);
     Ok(())
 }
@@ -511,6 +513,16 @@ fn main() {
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            // Claim ownership from any pre-login standby client running inside `--input-agent`,
+            // and keep ownership alive if the service is installed/restarted while the GUI is open.
+            let _ = win_service::notify_gui_takeover();
+            let _ = std::thread::Builder::new()
+                .name("gui-agent-keepalive".into())
+                .spawn(|| loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    let _ = win_service::notify_gui_takeover();
+                });
+
             // Remove tao's default foreground-only keyboard Raw Input registration so the
             // WebView/UI thread doesn't process unused WM_INPUT keyboard floods while visible.
             platform::disable_tao_keyboard_raw_input();
@@ -552,6 +564,7 @@ fn main() {
                         tauri::async_runtime::spawn(async move {
                             h.stop().await;
                             c.disconnect().await;
+                            win_service::notify_gui_stopped();
                             app_handle.exit(0);
                         });
                     }
@@ -606,6 +619,8 @@ fn main() {
                 if min_tray {
                     let _ = window.hide();
                     api.prevent_close();
+                } else {
+                    win_service::notify_gui_stopped();
                 }
             }
         })

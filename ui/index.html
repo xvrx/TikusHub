@@ -324,6 +324,15 @@
             <div id="client-transfer-list" class="transfer-list"></div>
           </div>
 
+          <div class="client-res-bar">
+            <div class="res-info">
+              <label for="client-retry-sec" class="tele-label has-tip" data-i18n="retryLabel" data-i18n-tip="retryTip">Retry Every (s)</label>
+            </div>
+            <div class="field w-tiny">
+              <input id="client-retry-sec" type="number" min="1" max="300" step="1" value="3" />
+            </div>
+          </div>
+
           <button id="btn-client-toggle" class="hud-btn cyan full-width" data-i18n="connectHost">
             Connect
           </button>
@@ -451,8 +460,8 @@
         </div>
 
         <div class="settings-block">
-          <div class="settings-title" data-i18n="svcSectionTitle">Lock-Screen &amp; UAC Service (Windows)</div>
-          <div class="sub" data-i18n="svcSectionDesc">Optional LocalSystem service enabling cursor &amp; keyboard control on the Windows Login/Lock screen and UAC prompts. Keep tikusHub.exe in a fixed folder.</div>
+          <div class="settings-title" data-i18n="svcSectionTitle">Pre-Login &amp; Lock-Screen Service (Windows)</div>
+          <div class="sub" data-i18n="svcSectionDesc">Optional LocalSystem service for cold-boot pre-login auto-connect (Client), Windows Lock Screen (Winlogon), and UAC prompts. Keep tikusHub.exe in a fixed folder.</div>
           <div class="settings-btn-row">
             <span id="settings-svc-status" class="admin-badge warn">Not Installed</span>
             <button id="btn-settings-svc-install" class="hud-btn small cyan" data-i18n="installSvc">Install Service</button>
